@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Grafton Flowers – Team Inbox (sample data)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="sample-banner">SAMPLE DATA ONLY — not connected to WhatsApp. Conversations and customers below are made-up placeholders.</div>
+<div class="app">
+  <aside class="sidebar">
+    <header class="side-head">
+      <div><h1>Grafton Flowers</h1><div class="sub">Team inbox · WhatsApp customer replies</div></div>
+      <button id="resetBtn" class="ghost small" title="Restore the sample conversations">Reset sample</button>
+    </header>
+    <div class="filters" id="filters">
+      <button data-f="all" class="active">All</button>
+      <button data-f="needs">Needs human</button>
+      <button data-f="bot">Bot</button>
+      <button data-f="human">Human</button>
+    </div>
+    <ul id="chatList" class="chat-list"></ul>
+  </aside>
+  <main class="thread" id="thread"></main>
+</div>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body></html>
