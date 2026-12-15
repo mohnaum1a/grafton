@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Grafton Flowers – Team Inbox (sample data)</title>
+<html lang="en"><head><meta charset="utf-8"><title>Grafton Flowers – Team Inbox</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="style.css"></head>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css"></head>
 <body>
-<div class="sample-banner">SAMPLE DATA ONLY — not connected to WhatsApp. Conversations and customers below are made-up placeholders.</div>
+<div class="sample-banner">Sample chats are placeholders. WhatsApp messages sent to +974 3348 9933 appear here after this inbox receives them. This page has no login, so anyone with the address can read stored messages.</div>
 <div class="app">
   <aside class="sidebar">
     <header class="side-head">
@@ -15,11 +16,13 @@
       <button data-f="needs">Needs human</button>
       <button data-f="bot">Bot</button>
       <button data-f="human">Human</button>
+      <button data-f="whatsapp">WhatsApp</button>
     </div>
     <ul id="chatList" class="chat-list"></ul>
+    <div class="side-links"><a href="/privacy">Privacy</a><a href="/data-deletion">Data deletion</a></div>
   </aside>
   <main class="thread" id="thread"></main>
 </div>
-<script src="data.js"></script>
-<script src="app.js"></script>
+<script src="/data.js"></script>
+<script src="/app.js"></script>
 </body></html>

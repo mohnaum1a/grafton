@@ -1,0 +1,7 @@
+# Webhook storage and local secrets. Do not commit these.
+webhook-data/
+.webhook-verify-token
+.env
+.env.*
+!.env.example
+node_modules/

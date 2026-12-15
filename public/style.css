@@ -7,11 +7,12 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .side-head{padding:14px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #eee}
 .side-head h1{font-size:18px;margin:0;color:#7a1f3d}
 .sub{font-size:12px;color:#7b8794}
-.filters{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #eee}
+.filters{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #eee;flex-wrap:wrap}
 .filters button{border:1px solid #ddd;background:#fff;border-radius:999px;padding:4px 11px;cursor:pointer;font-size:12px}
 .filters button.active{background:#7a1f3d;color:#fff;border-color:#7a1f3d}
 .chat-list{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
 .chat-item{padding:12px 16px;border-bottom:1px solid #f0ece4;cursor:pointer;border-left:4px solid transparent}
+.chat-item.static{cursor:default}
 .chat-item:hover{background:#faf8f4}
 .chat-item.selected{background:#f6eef1;border-left-color:#7a1f3d}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -23,6 +24,7 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .badge.bot{background:#e1f0ff;color:#0b5cad}
 .badge.human{background:#e3f6e8;color:#1b7a3a}
 .badge.pay{background:#fff1d6;color:#9a5b00}
+.badge.wa{background:#e7f6ee;color:#0f6b4c}
 .unread{background:#7a1f3d;color:#fff;border-radius:999px;min-width:18px;height:18px;font-size:11px;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
 .thread{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
 .empty{margin:auto;color:#7b8794}
@@ -58,6 +60,25 @@ button.primary:disabled{background:#c9b7be;cursor:not-allowed}
 button.green{background:#1b7a3a;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer}
 button.green:disabled{background:#a9c9b3;cursor:not-allowed}
 button.ghost{background:#fff;border:1px solid #cfc8bb;border-radius:8px;padding:7px 12px;cursor:pointer;font-weight:600}
-button.small{padding:4px 10px;font-size:12px}
+button.small{padding:4px 10px;font-size:12px;white-space:nowrap}
 .locked{background:#f2f4f7;color:#52606d;padding:14px 20px;border-top:1px solid #e3ded5;text-align:center}
 .err{color:#b42318;font-size:12px}
+.side-links{display:flex;gap:14px;padding:10px 16px;border-top:1px solid #eee;font-size:12px}
+.side-links a{color:#7a1f3d;font-weight:700;text-decoration:none}
+.side-links a:hover{text-decoration:underline}
+body.doc-page{display:block;height:auto;background:#f2efe9}
+.doc{max-width:40rem;margin:0 auto;padding:28px 16px 72px}
+.doc-card{background:#fff;border:1px solid #e3ded5;border-radius:16px;padding:22px 18px 32px}
+.brand{display:flex;gap:14px;align-items:center;margin-bottom:8px}
+.brand img{width:56px;height:56px;border-radius:12px;display:block}
+.brand h1{margin:0;font-size:26px;color:#7a1f3d;line-height:1.2}
+.kicker{margin:2px 0 0;color:#7b8794;font-size:13px}
+.docs-nav{font-size:14px;margin:12px 0 18px}
+.docs-nav a,.doc a{color:#7a1f3d}
+.doc h2{font-size:18px;margin:26px 0 8px}
+.doc p,.doc li{font-size:16px;line-height:1.55;overflow-wrap:anywhere}
+.doc ul,.doc ol{margin:8px 0 0;padding-left:1.25rem}
+.doc li+li{margin-top:6px}
+@media (min-width:640px){
+  .doc-card{padding:28px 32px 40px}
+}
