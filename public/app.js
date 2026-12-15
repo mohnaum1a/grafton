@@ -169,7 +169,7 @@
 
   async function refreshReceived() {
     try {
-      const r = await fetch("/api/messages", { cache: "no-store" });
+      const r = await fetch("/api/messages", { cache: "no-store", credentials: "same-origin" });
       if (!r.ok) return;
       const text = await r.text();
       if (text === lastPayload) return;

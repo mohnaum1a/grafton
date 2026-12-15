@@ -1,5 +1,9 @@
 // Grafton Flowers inbox + WhatsApp webhook receiver. No dependencies.
 // Usage: node server.js [port]
+// The inbox page and GET /api/messages use HTTP Basic auth. The password is
+// INBOX_PASSWORD; the username can be anything. If that variable is unset, both
+// stay closed and stored messages are not returned. Do not commit the password.
+// /privacy, /data-deletion, /icon.png, and /webhook do not use this password.
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -29,6 +33,15 @@ function createServer(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(__dirname, "webhook-data");
   const eventsFile = path.join(dataDir, "events.jsonl");
   fs.mkdirSync(dataDir, { recursive: true });
+
+  function configuredInboxPassword() {
+    if (Object.prototype.hasOwnProperty.call(options, "inboxPassword")) {
+      return String(options.inboxPassword || "").trim();
+    }
+    const fromEnv = process.env.INBOX_PASSWORD;
+    if (typeof fromEnv === "string" && fromEnv.trim()) return fromEnv.trim();
+    return "";
+  }
 
   function configuredToken() {
     if (Object.prototype.hasOwnProperty.call(options, "verifyToken")) {
@@ -111,6 +124,12 @@ function createServer(options = {}) {
     }
 
     const page = normalizePath(pathname);
+    if (page === "/api/messages" || page === "/index.html") {
+      if (!inboxAuthorized(req)) {
+        sendUnauthorized(req, res);
+        return;
+      }
+    }
     if (page === "/api/messages") {
       if (req.method !== "GET" && req.method !== "HEAD") {
         res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
@@ -208,6 +227,12 @@ function createServer(options = {}) {
     res.end("Method not allowed");
   }
 
+  function inboxAuthorized(req) {
+    const expected = configuredInboxPassword();
+    if (!expected) return false;
+    return tokenMatches(basicPassword(req), expected);
+  }
+
   function sendMessages(req, res) {
     let chats = [];
     try {
@@ -248,6 +273,34 @@ function publicFile(pathname) {
   const filePath = path.resolve(publicRoot, rel);
   if (filePath !== publicRoot && !filePath.startsWith(publicRoot + path.sep)) return null;
   return filePath;
+}
+
+function sendUnauthorized(req, res) {
+  const body = "Authentication required";
+  res.writeHead(401, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "WWW-Authenticate": 'Basic realm="Grafton Inbox", charset="UTF-8"',
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body)
+  });
+  if (req.method === "HEAD") res.end();
+  else res.end(body);
+}
+
+function basicPassword(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return "";
+  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header.trim());
+  if (!match) return "";
+  let decoded = "";
+  try {
+    decoded = Buffer.from(match[1], "base64").toString("utf8");
+  } catch (err) {
+    return "";
+  }
+  const colon = decoded.indexOf(":");
+  if (colon < 0) return "";
+  return decoded.slice(colon + 1);
 }
 
 function tokenMatches(provided, expected) {

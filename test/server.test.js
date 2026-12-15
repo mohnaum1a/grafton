@@ -17,9 +17,13 @@ function close(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
-function req(port, method, urlPath, body) {
+function basic(user, password) {
+  return { Authorization: "Basic " + Buffer.from(user + ":" + password).toString("base64") };
+}
+
+function req(port, method, urlPath, body, extraHeaders) {
   return new Promise((resolve, reject) => {
-    const headers = {};
+    const headers = Object.assign({}, extraHeaders);
     if (body != null) headers["Content-Length"] = Buffer.byteLength(body);
     const r = http.request({ hostname: "127.0.0.1", port, method, path: urlPath, headers }, (res) => {
       const chunks = [];
@@ -41,7 +45,8 @@ async function withServer(opts, fn) {
   const server = createServer(Object.assign({
     dataDir: dir,
     tokenFile: path.join(dir, "missing-token"),
-    verifyToken: ""
+    verifyToken: "",
+    inboxPassword: ""
   }, opts));
   const port = await listen(server);
   try {
@@ -77,6 +82,8 @@ test("privacy and data deletion pages are public html", async () => {
     assert.match(deletion, /How to request deletion/);
     assert.match(deletion, /href="\/privacy"/);
     assert.match(deletion, /does not have a contact email/);
+    assert.match(privacy, /password/i);
+    assert.doesNotMatch(privacy, /no login/i);
   });
 });
 
@@ -128,6 +135,9 @@ test("missing verify token returns 403 and does not crash", () => {
       const denied = await fetch(base + "/webhook?hub.mode=subscribe&hub.verify_token=nope&hub.challenge=111");
       const deniedBody = await denied.text();
       const privacy = await fetch(base + "/privacy");
+      const inbox = await fetch(base + "/");
+      const messages = await fetch(base + "/api/messages");
+      const icon = await fetch(base + "/icon.png");
       fs.writeFileSync(tokenFile, "file-token\\n");
       const ok = await fetch(base + "/webhook?hub.mode=subscribe&hub.verify_token=file-token&hub.challenge=884422");
       const okBody = await ok.text();
@@ -137,6 +147,9 @@ test("missing verify token returns 403 and does not crash", () => {
         denied: denied.status,
         deniedBody,
         privacy: privacy.status,
+        inbox: inbox.status,
+        messages: messages.status,
+        icon: icon.status,
         ok: ok.status,
         okBody,
         bad: bad.status,
@@ -147,6 +160,7 @@ test("missing verify token returns 403 and does not crash", () => {
   `);
   const env = Object.assign({}, process.env);
   delete env.WEBHOOK_VERIFY_TOKEN;
+  delete env.INBOX_PASSWORD;
   const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
@@ -154,6 +168,9 @@ test("missing verify token returns 403 and does not crash", () => {
   assert.equal(out.denied, 403);
   assert.equal(out.deniedBody, "Verification failed");
   assert.equal(out.privacy, 200);
+  assert.equal(out.inbox, 401);
+  assert.equal(out.messages, 401);
+  assert.equal(out.icon, 200);
   assert.equal(out.ok, 200);
   assert.equal(out.okBody, "884422");
   assert.equal(out.bad, 403);
@@ -161,7 +178,7 @@ test("missing verify token returns 403 and does not crash", () => {
 });
 
 test("inbox shows received WhatsApp messages and hides webhook internals", async () => {
-  await withServer({ verifyToken: "expected-token" }, async (port, dir) => {
+  await withServer({ verifyToken: "expected-token", inboxPassword: "test-only-inbox-password" }, async (port, dir) => {
     const textPayload = {
       object: "whatsapp_business_account",
       entry: [{
@@ -234,7 +251,12 @@ test("inbox shows received WhatsApp messages and hides webhook internals", async
       assert.equal(res.body.toString("utf8"), "EVENT_RECEIVED");
     }
 
-    const listed = await req(port, "GET", "/api/messages");
+    const hidden = await req(port, "GET", "/api/messages");
+    assert.equal(hidden.status, 401);
+    assert.equal(hidden.body.toString("utf8").includes("red roses"), false);
+    assert.equal(hidden.body.toString("utf8").includes("test-only-inbox-password"), false);
+
+    const listed = await req(port, "GET", "/api/messages", null, basic("inbox", "test-only-inbox-password"));
     assert.equal(listed.status, 200);
     assert.match(listed.headers["content-type"], /application\/json/);
     const data = JSON.parse(listed.body.toString("utf8"));
@@ -273,6 +295,111 @@ test("oversized webhook body is rejected and the server stays up", async () => {
     const page = await req(port, "GET", "/privacy");
     assert.equal(page.status, 200);
     const empty = await req(port, "GET", "/api/messages");
-    assert.deepEqual(JSON.parse(empty.body.toString("utf8")), { chats: [] });
+    assert.equal(empty.status, 401);
+    assert.equal(empty.body.toString("utf8"), "Authentication required");
   });
+});
+
+test("stored messages require the inbox password and public pages do not", async () => {
+  const secretText = "Private customer note";
+  await withServer({ inboxPassword: "   " }, async (port) => {
+    const posted = await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{ from: "97455550999", id: "wamid.SECRET", timestamp: "1710000000", type: "text", text: { body: secretText } }]
+    }));
+    assert.equal(posted.status, 200);
+    assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
+
+    for (const page of ["/", "/index.html", "/api/messages", "/api/messages/"]) {
+      const res = await req(port, "GET", page);
+      assert.equal(res.status, 401, page);
+      assert.equal(res.body.toString("utf8"), "Authentication required");
+      assert.equal(res.body.toString("utf8").includes(secretText), false);
+    }
+    const head = await req(port, "HEAD", "/api/messages");
+    assert.equal(head.status, 401);
+    assert.equal(head.body.length, 0);
+    const queried = await req(port, "GET", "/api/messages?password=test-only-inbox-password");
+    assert.equal(queried.status, 401);
+
+    for (const page of ["/privacy", "/data-deletion", "/icon.png", "/style.css"]) {
+      const res = await req(port, "GET", page);
+      assert.equal(res.status, 200, page);
+    }
+  });
+
+  await withServer({ verifyToken: "expected-token", inboxPassword: "test-only-inbox-password" }, async (port) => {
+    assert.equal((await req(port, "GET", "/privacy")).status, 200);
+    assert.equal((await req(port, "GET", "/data-deletion")).status, 200);
+    assert.equal((await req(port, "GET", "/icon.png")).status, 200);
+    const challenge = await req(port, "GET", "/webhook?hub.mode=subscribe&hub.verify_token=expected-token&hub.challenge=884422");
+    assert.equal(challenge.status, 200);
+    assert.equal(challenge.body.toString("utf8"), "884422");
+
+    const posted = await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{ from: "97455550111", id: "m1", timestamp: "1710000001", type: "text", text: { body: "Locked rose order" } }]
+    }));
+    assert.equal(posted.status, 200);
+
+    const wrong = await req(port, "GET", "/api/messages", null, basic("inbox", "wrong-password"));
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.body.toString("utf8").includes("Locked rose order"), false);
+    assert.equal(wrong.body.toString("utf8").includes("test-only-inbox-password"), false);
+
+    const page = await req(port, "GET", "/", null, basic("staff", "test-only-inbox-password"));
+    assert.equal(page.status, 200);
+    assert.match(page.headers["content-type"], /text\/html/);
+    assert.match(page.body.toString("utf8"), /requires the inbox password/);
+    assert.doesNotMatch(page.body.toString("utf8"), /no login/i);
+
+    const listed = await req(port, "GET", "/api/messages", null, basic("someone", "test-only-inbox-password"));
+    assert.equal(listed.status, 200);
+    assert.match(listed.body.toString("utf8"), /Locked rose order/);
+  });
+});
+
+test("INBOX_PASSWORD from the environment unlocks only the inbox", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-pass-"));
+  const script = path.join(dir, "run.js");
+  fs.writeFileSync(script, `
+    const { createServer } = require(${JSON.stringify(path.join(__dirname, "../server"))});
+    const server = createServer({
+      dataDir: ${JSON.stringify(path.join(dir, "data"))},
+      tokenFile: ${JSON.stringify(path.join(dir, "no-token"))}
+    });
+    server.listen(0, "127.0.0.1", async () => {
+      const base = "http://127.0.0.1:" + server.address().port;
+      const good = "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64");
+      const bad = "Basic " + Buffer.from("any:wrong-password").toString("base64");
+      const denied = await fetch(base + "/api/messages");
+      const wrong = await fetch(base + "/", { headers: { Authorization: bad } });
+      const ok = await fetch(base + "/api/messages", { headers: { Authorization: good } });
+      const privacy = await fetch(base + "/privacy");
+      const icon = await fetch(base + "/icon.png");
+      const webhook = await fetch(base + "/webhook?hub.mode=subscribe&hub.verify_token=x&hub.challenge=1");
+      console.log(JSON.stringify({
+        denied: denied.status,
+        wrong: wrong.status,
+        ok: ok.status,
+        okType: ok.headers.get("content-type"),
+        privacy: privacy.status,
+        icon: icon.status,
+        webhook: webhook.status
+      }));
+      server.close();
+    });
+  `);
+  const env = Object.assign({}, process.env);
+  delete env.WEBHOOK_VERIFY_TOKEN;
+  env.INBOX_PASSWORD = "test-only-inbox-password";
+  const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.denied, 401);
+  assert.equal(out.wrong, 401);
+  assert.equal(out.ok, 200);
+  assert.match(out.okType, /application\/json/);
+  assert.equal(out.privacy, 200);
+  assert.equal(out.icon, 200);
+  assert.equal(out.webhook, 403);
 });
