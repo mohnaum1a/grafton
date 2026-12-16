@@ -403,6 +403,7 @@
   async function refreshReceived(force) {
     try {
       const r = await fetch("/api/messages", { cache: "no-store", credentials: "same-origin" });
+      if (r.status === 401) { location.href = "/login"; return; }
       if (!r.ok) return;
       const text = await r.text();
       let data;
@@ -434,6 +435,13 @@
       }
     } catch (e) {}
   }
+
+  $("signOutBtn").addEventListener("click", async () => {
+    try {
+      await fetch("/api/logout", { method: "POST", credentials: "same-origin", cache: "no-store" });
+    } catch (e) {}
+    location.href = "/login";
+  });
 
   render();
   refreshReceived();

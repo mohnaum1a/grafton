@@ -1,11 +1,13 @@
 // Grafton Flowers inbox + WhatsApp webhook receiver. No dependencies.
 // Usage: node server.js [port]
-// The inbox page, GET /api/messages, POST /api/reply, and POST /api/chat use
-// HTTP Basic auth. The owner password is INBOX_PASSWORD and the username can be
-// anything. The four customer-service sign-ins default to Ironman, Aquaman,
-// Wolverine, and Hulk (STAFF_N_USER, STAFF_N_PASSWORD, and STAFF_N_NAME).
-// If no owner password and no staff password is set, the inbox
-// stays closed and stored messages are not returned.
+// The inbox page, GET /api/messages, POST /api/reply, and POST /api/chat use a
+// server session created by POST /api/login. The owner password is
+// INBOX_PASSWORD and the username can be anything, unless that username is a
+// staff sign-in. The four customer-service sign-ins default to Ironman,
+// Aquaman, Wolverine, and Hulk (STAFF_N_USER, STAFF_N_PASSWORD, and
+// STAFF_N_NAME). POST /api/logout deletes that session so the next person can
+// sign in on the same computer. If no owner password and no staff password is
+// set, the inbox stays closed and stored messages are not returned.
 // POST /api/reply sends a text reply through the WhatsApp Cloud API from phone
 // number id 1441636122374099 (+974 3348 9933). The access token is
 // WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the inbox
@@ -45,6 +47,8 @@ const DEFAULT_STAFF = [
 ];
 const MAX_LABELS = 8;
 const MAX_NOTES = 50;
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const SESSION_COOKIE = "grafton_session";
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -64,8 +68,10 @@ function createServer(options = {}) {
   const eventsFile = path.join(dataDir, "events.jsonl");
   const repliesFile = path.join(dataDir, "replies.jsonl");
   const stateFile = path.join(dataDir, "inbox-state.json");
+  const sessionsFile = path.join(dataDir, "sessions.json");
   fs.mkdirSync(dataDir, { recursive: true });
   let stateQueue = Promise.resolve();
+  let sessionQueue = Promise.resolve();
 
   function configuredInboxPassword() {
     if (Object.prototype.hasOwnProperty.call(options, "inboxPassword")) {
@@ -104,19 +110,34 @@ function createServer(options = {}) {
     return configuredStaff().map((member) => ({ id: member.id, name: member.name }));
   }
 
-  function currentActor(req) {
-    const creds = basicCredentials(req);
+  function actorFromLogin(username, password) {
+    const user = typeof username === "string" ? username : "";
+    const pass = typeof password === "string" ? password : "";
     for (const member of configuredStaff()) {
       if (!member.password) continue;
-      if (tokenMatches(creds.user, member.user) && tokenMatches(creds.password, member.password)) {
+      if (tokenMatches(user, member.user) && tokenMatches(pass, member.password)) {
         return { id: member.id, name: member.name, role: "staff" };
       }
     }
     const owner = configuredInboxPassword();
-    if (owner && tokenMatches(creds.password, owner)) {
+    if (owner && tokenMatches(pass, owner)) {
       return { id: "owner", name: "Owner", role: "owner" };
     }
     return null;
+  }
+
+  function currentActor(req) {
+    const id = sessionIdFromCookie(req);
+    if (!id) return null;
+    const record = loadSessions()[id];
+    if (!record || typeof record !== "object") return null;
+    if (typeof record.exp !== "number" || record.exp < Date.now()) return null;
+    if (record.role !== "owner" && record.role !== "staff") return null;
+    if (record.role === "owner" && record.id !== "owner") return null;
+    if (record.role === "staff" && !/^staff[1-4]$/.test(record.id)) return null;
+    const name = clip(record.name, 40);
+    if (!name) return null;
+    return { id: record.id, name, role: record.role };
   }
 
   function configuredAccessToken() {
@@ -205,11 +226,27 @@ function createServer(options = {}) {
     }
 
     const page = normalizePath(pathname);
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat" || page === "/index.html") {
+    if (page === "/api/login") {
+      handleLogin(req, res);
+      return;
+    }
+    if (page === "/api/logout") {
+      handleLogout(req, res);
+      return;
+    }
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat") {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
       }
+    }
+    if (page === "/index.html" && !inboxAuthorized(req)) {
+      redirectLogin(res);
+      return;
+    }
+    if (page === "/login.html" && inboxAuthorized(req)) {
+      redirectHome(res);
+      return;
     }
     if (page === "/api/reply") {
       handleReply(req, res);
@@ -557,6 +594,95 @@ function createServer(options = {}) {
     fs.renameSync(tmp, stateFile);
   }
 
+  function handleLogin(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
+      enqueueSession(() => {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          return { status: 400, body: { error: "invalid_login" } };
+        }
+        const obj = asObject(parsed);
+        if (!obj) return { status: 400, body: { error: "invalid_login" } };
+        const actor = actorFromLogin(obj.username, obj.password);
+        if (!actor) return { status: 401, body: { error: "invalid_login" } };
+        const sessions = loadSessions();
+        pruneSessions(sessions);
+        const id = crypto.randomBytes(32).toString("hex");
+        sessions[id] = { id: actor.id, name: actor.name, role: actor.role, exp: Date.now() + SESSION_MS };
+        saveSessions(sessions);
+        return { status: 200, body: { ok: true, me: publicActor(actor) }, sessionId: id };
+      }).then((result) => {
+        if (res.headersSent) return;
+        const extra = result.sessionId
+          ? { "Set-Cookie": sessionCookieHeader(req, result.sessionId, Math.floor(SESSION_MS / 1000)) }
+          : null;
+        writeJson(res, result.status, result.body, extra);
+      }).catch(() => {
+        if (!res.headersSent) writeJson(res, 500, { error: "store_failed" });
+      });
+    });
+  }
+
+  function handleLogout(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const id = sessionIdFromCookie(req);
+    enqueueSession(() => {
+      if (id) {
+        const sessions = loadSessions();
+        delete sessions[id];
+        pruneSessions(sessions);
+        saveSessions(sessions);
+      }
+      return { ok: true };
+    }).then(() => {
+      if (res.headersSent) return;
+      writeJson(res, 200, { ok: true }, { "Set-Cookie": sessionCookieHeader(req, "", 0) });
+    }).catch(() => {
+      if (!res.headersSent) writeJson(res, 500, { error: "store_failed" });
+    });
+  }
+
+  function enqueueSession(fn) {
+    const run = sessionQueue.then(fn, fn);
+    sessionQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  function loadSessions() {
+    let text;
+    try {
+      text = fs.readFileSync(sessionsFile, "utf8");
+    } catch (err) {
+      return {};
+    }
+    try {
+      const obj = JSON.parse(text);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+      if (!obj.sessions || typeof obj.sessions !== "object" || Array.isArray(obj.sessions)) return {};
+      return obj.sessions;
+    } catch (err) {
+      return {};
+    }
+  }
+
+  function saveSessions(sessions) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const tmp = path.join(dataDir, ".sessions-" + process.pid + ".tmp");
+    fs.writeFileSync(tmp, JSON.stringify({ sessions }));
+    fs.renameSync(tmp, sessionsFile);
+  }
+
   return server;
 }
 
@@ -564,6 +690,7 @@ function normalizePath(pathname) {
   let p = pathname;
   if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
   if (p === "/") return "/index.html";
+  if (p === "/login") return "/login.html";
   if (p === "/privacy") return "/privacy.html";
   if (p === "/data-deletion") return "/data-deletion.html";
   return p;
@@ -577,13 +704,13 @@ function publicFile(pathname) {
   return filePath;
 }
 
-function writeJson(res, status, obj) {
+function writeJson(res, status, obj, extraHeaders) {
   const json = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, {
+  res.writeHead(status, Object.assign({
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": json.length
-  });
+  }, extraHeaders || {}));
   res.end(json);
 }
 
@@ -591,12 +718,60 @@ function sendUnauthorized(req, res) {
   const body = "Authentication required";
   res.writeHead(401, {
     "Content-Type": "text/plain; charset=utf-8",
-    "WWW-Authenticate": 'Basic realm="Grafton Inbox", charset="UTF-8"',
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(body)
   });
   if (req.method === "HEAD") res.end();
   else res.end(body);
+}
+
+function redirectLogin(res) {
+  res.writeHead(302, { Location: "/login", "Cache-Control": "no-store" });
+  res.end();
+}
+
+function redirectHome(res) {
+  res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
+  res.end();
+}
+
+function sessionIdFromCookie(req) {
+  const header = req.headers.cookie;
+  if (typeof header !== "string") return "";
+  const parts = header.split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    const prefix = SESSION_COOKIE + "=";
+    if (!trimmed.startsWith(prefix)) continue;
+    const id = trimmed.slice(prefix.length);
+    return /^[a-f0-9]{64}$/.test(id) ? id : "";
+  }
+  return "";
+}
+
+function pruneSessions(sessions) {
+  const now = Date.now();
+  for (const id of Object.keys(sessions)) {
+    const record = sessions[id];
+    if (!record || typeof record.exp !== "number" || record.exp < now) delete sessions[id];
+  }
+}
+
+function cookieSecure(req) {
+  const forwarded = req.headers["x-forwarded-proto"];
+  return forwarded === "https";
+}
+
+function sessionCookieHeader(req, id, maxAge) {
+  const parts = [
+    SESSION_COOKIE + "=" + id,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=" + String(maxAge)
+  ];
+  if (cookieSecure(req)) parts.push("Secure");
+  return parts.join("; ");
 }
 
 function readLimitedBody(req, res, limit, onBody) {
@@ -625,22 +800,6 @@ function readLimitedBody(req, res, limit, onBody) {
       res.end("Bad request");
     }
   });
-}
-
-function basicCredentials(req) {
-  const header = req.headers.authorization;
-  if (typeof header !== "string") return { user: "", password: "" };
-  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header.trim());
-  if (!match) return { user: "", password: "" };
-  let decoded = "";
-  try {
-    decoded = Buffer.from(match[1], "base64").toString("utf8");
-  } catch (err) {
-    return { user: "", password: "" };
-  }
-  const colon = decoded.indexOf(":");
-  if (colon < 0) return { user: "", password: "" };
-  return { user: decoded.slice(0, colon), password: decoded.slice(colon + 1) };
 }
 
 function envValue(name) {

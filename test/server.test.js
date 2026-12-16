@@ -17,8 +17,16 @@ function close(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
-function basic(user, password) {
-  return { Authorization: "Basic " + Buffer.from(user + ":" + password).toString("base64") };
+async function session(port, user, password) {
+  const res = await req(port, "POST", "/api/login", JSON.stringify({ username: user, password: password }), {
+    "Content-Type": "application/json"
+  });
+  if (res.status !== 200) return {};
+  const setCookie = res.headers["set-cookie"];
+  const raw = Array.isArray(setCookie) ? setCookie[0] : String(setCookie || "");
+  const pair = raw.split(";")[0];
+  if (!pair.startsWith("grafton_session=")) return {};
+  return { Cookie: pair };
 }
 
 function req(port, method, urlPath, body, extraHeaders) {
@@ -137,7 +145,7 @@ test("missing verify token returns 403 and does not crash", () => {
       const denied = await fetch(base + "/webhook?hub.mode=subscribe&hub.verify_token=nope&hub.challenge=111");
       const deniedBody = await denied.text();
       const privacy = await fetch(base + "/privacy");
-      const inbox = await fetch(base + "/");
+      const inbox = await fetch(base + "/", { redirect: "manual" });
       const messages = await fetch(base + "/api/messages");
       const icon = await fetch(base + "/icon.png");
       fs.writeFileSync(tokenFile, "file-token\\n");
@@ -150,6 +158,7 @@ test("missing verify token returns 403 and does not crash", () => {
         deniedBody,
         privacy: privacy.status,
         inbox: inbox.status,
+        inboxLocation: inbox.headers.get("location"),
         messages: messages.status,
         icon: icon.status,
         ok: ok.status,
@@ -171,7 +180,8 @@ test("missing verify token returns 403 and does not crash", () => {
   assert.equal(out.denied, 403);
   assert.equal(out.deniedBody, "Verification failed");
   assert.equal(out.privacy, 200);
-  assert.equal(out.inbox, 401);
+  assert.equal(out.inbox, 302);
+  assert.equal(out.inboxLocation, "/login");
   assert.equal(out.messages, 401);
   assert.equal(out.icon, 200);
   assert.equal(out.ok, 200);
@@ -259,7 +269,7 @@ test("inbox shows received WhatsApp messages and hides webhook internals", async
     assert.equal(hidden.body.toString("utf8").includes("red roses"), false);
     assert.equal(hidden.body.toString("utf8").includes("test-only-inbox-password"), false);
 
-    const listed = await req(port, "GET", "/api/messages", null, basic("inbox", "test-only-inbox-password"));
+    const listed = await req(port, "GET", "/api/messages", null, await session(port, "inbox", "test-only-inbox-password"));
     assert.equal(listed.status, 200);
     assert.match(listed.headers["content-type"], /application\/json/);
     const data = JSON.parse(listed.body.toString("utf8"));
@@ -312,10 +322,17 @@ test("stored messages require the inbox password and public pages do not", async
     assert.equal(posted.status, 200);
     assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
 
-    for (const page of ["/", "/index.html", "/api/messages", "/api/messages/"]) {
+    for (const page of ["/", "/index.html"]) {
+      const res = await req(port, "GET", page);
+      assert.equal(res.status, 302, page);
+      assert.equal(res.headers.location, "/login");
+      assert.equal(res.body.toString("utf8").includes(secretText), false);
+    }
+    for (const page of ["/api/messages", "/api/messages/"]) {
       const res = await req(port, "GET", page);
       assert.equal(res.status, 401, page);
       assert.equal(res.body.toString("utf8"), "Authentication required");
+      assert.equal(res.headers["www-authenticate"], undefined);
       assert.equal(res.body.toString("utf8").includes(secretText), false);
     }
     const head = await req(port, "HEAD", "/api/messages");
@@ -343,18 +360,18 @@ test("stored messages require the inbox password and public pages do not", async
     }));
     assert.equal(posted.status, 200);
 
-    const wrong = await req(port, "GET", "/api/messages", null, basic("inbox", "wrong-password"));
+    const wrong = await req(port, "GET", "/api/messages", null, await session(port, "inbox", "wrong-password"));
     assert.equal(wrong.status, 401);
     assert.equal(wrong.body.toString("utf8").includes("Locked rose order"), false);
     assert.equal(wrong.body.toString("utf8").includes("test-only-inbox-password"), false);
 
-    const page = await req(port, "GET", "/", null, basic("staff", "test-only-inbox-password"));
+    const page = await req(port, "GET", "/", null, await session(port, "staff", "test-only-inbox-password"));
     assert.equal(page.status, 200);
     assert.match(page.headers["content-type"], /text\/html/);
     assert.match(page.body.toString("utf8"), /requires the inbox password/);
     assert.doesNotMatch(page.body.toString("utf8"), /no login/i);
 
-    const listed = await req(port, "GET", "/api/messages", null, basic("someone", "test-only-inbox-password"));
+    const listed = await req(port, "GET", "/api/messages", null, await session(port, "someone", "test-only-inbox-password"));
     assert.equal(listed.status, 200);
     assert.match(listed.body.toString("utf8"), /Locked rose order/);
   });
@@ -371,11 +388,20 @@ test("INBOX_PASSWORD from the environment unlocks only the inbox", () => {
     });
     server.listen(0, "127.0.0.1", async () => {
       const base = "http://127.0.0.1:" + server.address().port;
-      const good = "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64");
-      const bad = "Basic " + Buffer.from("any:wrong-password").toString("base64");
+      async function signIn(username, password) {
+        const res = await fetch(base + "/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+          redirect: "manual"
+        });
+        const setCookie = res.headers.get("set-cookie") || "";
+        return { status: res.status, headers: { Cookie: setCookie.split(";")[0] } };
+      }
       const denied = await fetch(base + "/api/messages");
-      const wrong = await fetch(base + "/", { headers: { Authorization: bad } });
-      const ok = await fetch(base + "/api/messages", { headers: { Authorization: good } });
+      const wrong = await signIn("any", "wrong-password");
+      const signed = await signIn("any", "test-only-inbox-password");
+      const ok = await fetch(base + "/api/messages", { headers: signed.headers });
       const privacy = await fetch(base + "/privacy");
       const icon = await fetch(base + "/icon.png");
       const webhook = await fetch(base + "/webhook?hub.mode=subscribe&hub.verify_token=x&hub.challenge=1");
@@ -457,7 +483,7 @@ test("real WhatsApp chats can send a reply through the Cloud API url", async () 
     await seedInbound(port, "97455551212", "wamid.IN", "Do you have red roses?");
     await seedInbound(port, "97455551313", "wamid.OTHER", "A different chat");
     const eventsBefore = fs.readFileSync(path.join(dir, "events.jsonl"));
-    const auth = basic("staff", INBOX_PASSWORD);
+    const auth = await session(port, "staff", INBOX_PASSWORD);
 
     const hidden = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
@@ -470,7 +496,7 @@ test("real WhatsApp chats can send a reply through the Cloud API url", async () 
     const wrong = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "OUTBOUND-REPLY-MARKER"
-    }), basic("staff", "wrong-password"));
+    }), await session(port, "staff", "wrong-password"));
     assert.equal(wrong.status, 401);
     assert.equal(seen.length, 0);
 
@@ -549,7 +575,7 @@ test("a manual payment link is sent as a WhatsApp text message", async () => {
     }
   }, async (port, dir) => {
     await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
-    const auth = basic("inbox", INBOX_PASSWORD);
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
     const link = "https://pay.example.com/order/sample-1";
     const bad = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
@@ -603,7 +629,7 @@ test("send failures stay off the webhook log and do not call Graph when sending 
     }
   }, async (port) => {
     await seedInbound(port, "97455551212", "wamid.IN", "Hello");
-    const auth = basic("inbox", INBOX_PASSWORD);
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "This must not be sent"
@@ -635,7 +661,7 @@ test("send failures stay off the webhook log and do not call Graph when sending 
     }
   }, async (port, dir) => {
     await seedInbound(port, "97455551212", "wamid.IN", "Hello");
-    const auth = basic("inbox", INBOX_PASSWORD);
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
     const eventsBefore = fs.readFileSync(path.join(dir, "events.jsonl"));
     const cases = [
       [{ id: "wa:97455559999", text: "Nope" }, 404],
@@ -675,11 +701,12 @@ test("the inbox page shows a WhatsApp reply composer and the unconfigured messag
     assert.match(js, /source === "whatsapp"/);
     assert.doesNotMatch(js, /does not send a reply/);
     assert.doesNotMatch(js, /6663 5344|66635344/);
-    const page = await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD));
-    assert.equal(page.status, 401);
+    const page = await req(port, "GET", "/");
+    assert.equal(page.status, 302);
+    assert.equal(page.headers.location, "/login");
   });
   await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
-    const page = await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD));
+    const page = await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD));
     assert.equal(page.status, 200);
     assert.match(page.body.toString("utf8"), /requires the inbox password/);
     assert.match(page.body.toString("utf8"), /A reply in a WhatsApp chat is sent from that number/);
@@ -722,11 +749,11 @@ test("the HTTP client posts a text message to a local stand-in for the Cloud API
       const sent = await req(port, "POST", "/api/reply", JSON.stringify({
         id: "wa:97455551212",
         text: "Your bouquet is ready."
-      }), basic("inbox", INBOX_PASSWORD));
+      }), await session(port, "inbox", INBOX_PASSWORD));
       assert.equal(sent.status, 200);
       assert.deepEqual(JSON.parse(sent.body.toString("utf8")), { ok: true });
       assert.deepEqual(fs.readFileSync(path.join(dir, "events.jsonl")), eventsBefore);
-      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, basic("inbox", INBOX_PASSWORD))).body.toString("utf8"));
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
       assert.equal(listed.chats[0].messages[1].from, "agent");
       assert.equal(listed.chats[0].messages[1].text, "Your bouquet is ready.");
     });
@@ -783,7 +810,12 @@ test("WHATSAPP_ACCESS_TOKEN from the environment is sent only to the local stand
       });
       server.listen(0, "127.0.0.1", async () => {
         const base = "http://127.0.0.1:" + server.address().port;
-        const auth = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+        const signed = await fetch(base + "/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: "any", password: "test-only-inbox-password" })
+        });
+        const auth = { Cookie: (signed.headers.get("set-cookie") || "").split(";")[0] };
         const inbound = await fetch(base + "/webhook", {
           method: "POST",
           body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env", timestamp: "1710000000", type: "text", text: { body: "Need roses" } }] })
@@ -882,7 +914,12 @@ test("an unset WHATSAPP_ACCESS_TOKEN does not send and webhooks still arrive", (
     });
     server.listen(0, "127.0.0.1", async () => {
       const base = "http://127.0.0.1:" + server.address().port;
-      const auth = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+      const signed = await fetch(base + "/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "any", password: "test-only-inbox-password" })
+      });
+      const auth = { Cookie: (signed.headers.get("set-cookie") || "").split(";")[0] };
       const inbound = await fetch(base + "/webhook", {
         method: "POST",
         body: JSON.stringify({ messages: [{ from: "97455551212", id: "m1", timestamp: "1710000000", type: "text", text: { body: "Hello" } }] })
@@ -962,15 +999,15 @@ test("staff sign-ins are separate and the owner password still opens the inbox",
     assert.equal(closed.status, 401);
     assert.equal(closed.body.toString("utf8").includes("tulips"), false);
 
-    const wrong = await req(port, "GET", "/api/messages", null, basic("staff2", "wrong-password"));
+    const wrong = await req(port, "GET", "/api/messages", null, await session(port, "staff2", "wrong-password"));
     assert.equal(wrong.status, 401);
-    const swapped = await req(port, "GET", "/api/messages", null, basic("staff2", STAFF_PASSWORDS.staff1));
+    const swapped = await req(port, "GET", "/api/messages", null, await session(port, "staff2", STAFF_PASSWORDS.staff1));
     assert.equal(swapped.status, 401);
-    const disabledUser = await req(port, "GET", "/api/messages", null, basic("someone", STAFF_PASSWORDS.staff3));
+    const disabledUser = await req(port, "GET", "/api/messages", null, await session(port, "someone", STAFF_PASSWORDS.staff3));
     assert.equal(disabledUser.status, 401);
 
     for (const [user, name] of [["staff1", "Hana"], ["staff2", "Rami"], ["staff3", "Noor"], ["staff4", "Lina"]]) {
-      const listed = await req(port, "GET", "/api/messages", null, basic(user, STAFF_PASSWORDS[user]));
+      const listed = await req(port, "GET", "/api/messages", null, await session(port, user, STAFF_PASSWORDS[user]));
       assert.equal(listed.status, 200, user);
       const data = JSON.parse(listed.body.toString("utf8"));
       assert.deepEqual(data.me, { id: user, name, role: "staff" });
@@ -979,9 +1016,9 @@ test("staff sign-ins are separate and the owner password still opens the inbox",
       assert.equal(listed.body.toString("utf8").includes(INBOX_PASSWORD), false);
     }
 
-    const owner = await req(port, "GET", "/", null, basic("owner-browser", INBOX_PASSWORD));
+    const owner = await req(port, "GET", "/", null, await session(port, "owner-browser", INBOX_PASSWORD));
     assert.equal(owner.status, 200);
-    const ownerApi = JSON.parse((await req(port, "GET", "/api/messages", null, basic("staff1", INBOX_PASSWORD))).body.toString("utf8"));
+    const ownerApi = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "staff1", INBOX_PASSWORD))).body.toString("utf8"));
     assert.deepEqual(ownerApi.me, { id: "owner", name: "Owner", role: "owner" });
     assert.deepEqual(ownerApi.staff.map((member) => member.name), ["Hana", "Rami", "Noor", "Lina"]);
     assert.deepEqual(ownerApi.labels, ["Product question", "Order help", "Payment", "Complaint"]);
@@ -1012,7 +1049,7 @@ test("replies record the signed-in staff member and stay on the WhatsApp send pa
       text: "Older saved reply",
       link: false
     }) + "\n");
-    const staffAuth = basic("staff2", STAFF_PASSWORDS.staff2);
+    const staffAuth = await session(port, "staff2", STAFF_PASSWORDS.staff2);
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "Rami is sending this"
@@ -1029,7 +1066,7 @@ test("replies record the signed-in staff member and stay on the WhatsApp send pa
       id: "wa:97455551212",
       text: "https://pay.example.com/order/sample-2",
       link: true
-    }), basic("anyone", INBOX_PASSWORD));
+    }), await session(port, "anyone", INBOX_PASSWORD));
     assert.equal(ownerSent.status, 200);
     assert.equal(seen.length, 2);
     assert.equal(seen[1].payload.text.preview_url, true);
@@ -1073,8 +1110,8 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
   const port = await listen(first);
   try {
     await seedInbound(port, "97455551212", "wamid.IN", "Where is my order?");
-    const auth = basic("staff1", STAFF_PASSWORDS.staff1);
-    const other = basic("staff4", STAFF_PASSWORDS.staff4);
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const other = await session(port, "staff4", STAFF_PASSWORDS.staff4);
     const before = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     assert.equal(before.chats[0].mode, "human");
     assert.equal(before.chats[0].assignee, "");
@@ -1153,7 +1190,7 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
   const second = createServer(baseOpts);
   const port2 = await listen(second);
   try {
-    const listed = JSON.parse((await req(port2, "GET", "/api/messages", null, basic("staff4", STAFF_PASSWORDS.staff4))).body.toString("utf8"));
+    const listed = JSON.parse((await req(port2, "GET", "/api/messages", null, await session(port2, "staff4", STAFF_PASSWORDS.staff4))).body.toString("utf8"));
     assert.equal(listed.chats[0].assignee, "");
     assert.equal(listed.chats[0].mode, "bot");
     assert.deepEqual(listed.chats[0].labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
@@ -1176,7 +1213,7 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
     }
   }, async (port) => {
     await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
-    const auth = basic("staff4", STAFF_PASSWORDS.staff4);
+    const auth = await session(port, "staff4", STAFF_PASSWORDS.staff4);
     const initial = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     assert.equal(initial.chats[0].mode, "human");
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
@@ -1210,7 +1247,7 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
 
 test("the inbox page exposes staff, assignment, labels, and the bot switch", async () => {
   await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
-    const page = (await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD))).body.toString("utf8");
+    const page = (await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8");
     const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
     const readme = fs.readFileSync(path.join(__dirname, "../README.md"), "utf8");
     const example = fs.readFileSync(path.join(__dirname, "../.env.example"), "utf8");
@@ -1268,16 +1305,30 @@ test("DATA_DIR and staff environment variables configure storage and display nam
     });
     server.listen(0, "127.0.0.1", async () => {
       const base = "http://127.0.0.1:" + server.address().port;
-      const staff = { Authorization: "Basic " + Buffer.from("agent.two:test-staff-2-secret").toString("base64") };
-      const owner = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+      async function signIn(username, password) {
+        const res = await fetch(base + "/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password })
+        });
+        return { Cookie: (res.headers.get("set-cookie") || "").split(";")[0] };
+      }
+      const staff = await signIn("agent.two", "test-staff-2-secret");
+      const owner = await signIn("any", "test-only-inbox-password");
       const inbound = await fetch(base + "/webhook", {
         method: "POST",
         body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env", timestamp: "1710000000", type: "text", text: { body: "Need roses" } }] })
       });
-      const denied = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("staff2:test-staff-2-secret").toString("base64") } });
-      const ironman = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("Ironman:test-staff-1-secret").toString("base64") } });
+      const deniedLogin = await fetch(base + "/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "staff2", password: "test-staff-2-secret" })
+      });
+      const ironmanHeaders = await signIn("Ironman", "test-staff-1-secret");
+      const ironman = await fetch(base + "/api/messages", { headers: ironmanHeaders });
       const ironBody = await ironman.text();
-      const hulk = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("Hulk:test-staff-4-secret").toString("base64") } });
+      const hulkHeaders = await signIn("Hulk", "test-staff-4-secret");
+      const hulk = await fetch(base + "/api/messages", { headers: hulkHeaders });
       const hulkBody = await hulk.text();
       const me = await fetch(base + "/api/messages", { headers: staff });
       const meBody = await me.text();
@@ -1303,7 +1354,7 @@ test("DATA_DIR and staff environment variables configure storage and display nam
       const icon = await fetch(base + "/icon.png");
       console.log(JSON.stringify({
         inbound: inbound.status,
-        denied: denied.status,
+        denied: deniedLogin.status,
         ironman: ironman.status,
         ironName: JSON.parse(ironBody).me,
         hulk: hulk.status,
@@ -1367,4 +1418,90 @@ test("DATA_DIR and staff environment variables configure storage and display nam
   assert.equal(out.outside, false);
   assert.equal(out.privacy, 200);
   assert.equal(out.icon, 200);
+});
+
+test("sign-in and sign-out switch accounts and leave webhook and privacy public", async () => {
+  const preserved = { chats: { "97455551212": { mode: "human", assignee: "staff4", labels: ["Payment"], notes: [] } } };
+  await withServer({
+    verifyToken: "expected-token",
+    inboxPassword: INBOX_PASSWORD,
+    staff: [
+      { id: "staff1", user: "Ironman", password: "test-staff-1-secret", name: "Ironman" },
+      { id: "staff2", user: "Aquaman", password: "test-staff-2-secret", name: "Aquaman" },
+      { id: "staff3", user: "Wolverine", password: "test-staff-3-secret", name: "Wolverine" },
+      { id: "staff4", user: "Hulk", password: "test-staff-4-secret", name: "Hulk" }
+    ]
+  }, async (port, dir) => {
+    fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(preserved));
+    const loginPage = await req(port, "GET", "/login");
+    assert.equal(loginPage.status, 200);
+    const loginHtml = loginPage.body.toString("utf8");
+    assert.match(loginHtml, /id="username"/);
+    assert.match(loginHtml, /id="password"/);
+    assert.match(loginHtml, /type="password"/);
+    assert.match(loginHtml, /Sign in/);
+    assert.match(loginHtml, /Ironman/);
+    assert.doesNotMatch(loginHtml, /test-staff|test-only-inbox-password/);
+    assert.doesNotMatch(loginHtml, /6663 5344|66635344/);
+
+    const closed = await req(port, "GET", "/");
+    assert.equal(closed.status, 302);
+    assert.equal(closed.headers.location, "/login");
+    const basicHeader = { Authorization: "Basic " + Buffer.from("Ironman:test-staff-1-secret").toString("base64") };
+    const ignored = await req(port, "GET", "/api/messages", null, basicHeader);
+    assert.equal(ignored.status, 401);
+    assert.equal(ignored.headers["www-authenticate"], undefined);
+    assert.equal(ignored.body.toString("utf8"), "Authentication required");
+
+    const wrong = await req(port, "POST", "/api/login", JSON.stringify({
+      username: "Ironman",
+      password: "wrong-password"
+    }), { "Content-Type": "application/json" });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.headers["set-cookie"], undefined);
+    assert.equal(wrong.body.toString("utf8").includes("test-staff-1-secret"), false);
+
+    const ironman = await session(port, "Ironman", "test-staff-1-secret");
+    const mine = JSON.parse((await req(port, "GET", "/api/messages", null, ironman)).body.toString("utf8"));
+    assert.deepEqual(mine.me, { id: "staff1", name: "Ironman", role: "staff" });
+    const home = await req(port, "GET", "/", null, ironman);
+    assert.equal(home.status, 200);
+    assert.match(home.body.toString("utf8"), /Sign out/);
+    assert.match(home.body.toString("utf8"), /id="signOutBtn"/);
+    const again = await req(port, "GET", "/login", null, ironman);
+    assert.equal(again.status, 302);
+    assert.equal(again.headers.location, "/");
+
+    const sessions = fs.readFileSync(path.join(dir, "sessions.json"), "utf8");
+    assert.equal(sessions.includes("test-staff-1-secret"), false);
+    assert.equal(sessions.includes(INBOX_PASSWORD), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8")), preserved);
+
+    const loggedOut = await req(port, "POST", "/api/logout", "", ironman);
+    assert.equal(loggedOut.status, 200);
+    assert.match(String(loggedOut.headers["set-cookie"]), /Max-Age=0/);
+    const stale = await req(port, "GET", "/api/messages", null, ironman);
+    assert.equal(stale.status, 401);
+    assert.equal(stale.body.toString("utf8").includes("Ironman"), false);
+
+    const hulk = await session(port, "Hulk", "test-staff-4-secret");
+    const next = JSON.parse((await req(port, "GET", "/api/messages", null, hulk)).body.toString("utf8"));
+    assert.deepEqual(next.me, { id: "staff4", name: "Hulk", role: "staff" });
+    const owner = await session(port, "owner-browser", INBOX_PASSWORD);
+    const ownerMe = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    assert.deepEqual(ownerMe.me, { id: "owner", name: "Owner", role: "owner" });
+
+    assert.equal((await req(port, "GET", "/privacy")).status, 200);
+    assert.equal((await req(port, "GET", "/data-deletion")).status, 200);
+    assert.equal((await req(port, "GET", "/icon.png")).status, 200);
+    const webhook = await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{ from: "97455551212", id: "m-public", timestamp: "1710000000", type: "text", text: { body: "Still arriving" } }]
+    }));
+    assert.equal(webhook.status, 200);
+    assert.equal(webhook.body.toString("utf8"), "EVENT_RECEIVED");
+    const challenge = await req(port, "GET", "/webhook?hub.mode=subscribe&hub.verify_token=expected-token&hub.challenge=884422");
+    assert.equal(challenge.status, 200);
+    assert.equal(challenge.body.toString("utf8"), "884422");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8")), preserved);
+  });
 });

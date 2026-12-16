@@ -6,6 +6,7 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .sidebar{width:360px;background:#fff;border-right:1px solid #e3ded5;display:flex;flex-direction:column;min-height:0}
 .side-head{padding:14px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #eee}
 .side-head h1{font-size:18px;margin:0;color:#7a1f3d}
+.side-actions{display:flex;gap:6px;align-items:center}
 .sub{font-size:12px;color:#7b8794}
 .filters{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #eee;flex-wrap:wrap}
 .filters button{border:1px solid #ddd;background:#fff;border-radius:999px;padding:4px 11px;cursor:pointer;font-size:12px}
@@ -74,6 +75,16 @@ button.small{padding:4px 10px;font-size:12px;white-space:nowrap}
 .side-links{display:flex;gap:14px;padding:10px 16px;border-top:1px solid #eee;font-size:12px}
 .side-links a{color:#7a1f3d;font-weight:700;text-decoration:none}
 .side-links a:hover{text-decoration:underline}
+body.login-page{display:block;height:auto;min-height:100%;background:#f2efe9}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.login-card{background:#fff;border:1px solid #e3ded5;border-radius:16px;padding:28px 24px;width:100%;max-width:24rem}
+.login-card h1{margin:0 0 8px;color:#7a1f3d;font-size:26px}
+.login-card p{color:#52606d;margin:0 0 8px}
+.login-card label{display:block;font-size:12px;font-weight:700;color:#52606d;margin:12px 0 4px}
+.login-card input{width:100%;font:inherit;border:1px solid #cfc8bb;border-radius:8px;padding:8px 10px}
+.login-card button{margin-top:16px;width:100%}
+.login-links{margin-top:16px;font-size:13px}
+.login-links a{color:#7a1f3d;font-weight:700;text-decoration:none}
 body.doc-page{display:block;height:auto;background:#f2efe9}
 .doc{max-width:40rem;margin:0 auto;padding:28px 16px 72px}
 .doc-card{background:#fff;border:1px solid #e3ded5;border-radius:16px;padding:22px 18px 32px}
