@@ -75,7 +75,7 @@ function normalizeOrder(raw) {
 }
 
 function knownStage(value) {
-  return value === "greeted" || value === "ask-item" || value === "browsing" || value === "gift-ask" || value === "gift-text" || value === "details"
+  return value === "greeted" || value === "ask-item" || value === "browsing" || value === "quoted" || value === "gift-ask" || value === "gift-text" || value === "details"
     ? value
     : "";
 }
@@ -267,7 +267,7 @@ function redactForModel(text) {
 }
 
 function giftCardDeclined(text) {
-  return /\b(?:no need (?:a )?gift card|no gift card|without (?:a )?gift card|no need (?:a )?card|don'?t need (?:a )?(?:gift )?card|no card)\b/i.test(String(text || ""));
+  return /\b(?:no need (?:a )?(?:gift )?card|no gift card|without (?:a )?(?:gift )?card|don'?t (?:need|want) (?:a )?(?:gift )?card|no card|card (?:is )?not needed)\b/i.test(String(text || ""));
 }
 
 function extractRecipient(text) {
@@ -297,7 +297,7 @@ function extractDeliveryTime(text) {
 }
 
 function giftCardFromMessage(text, order) {
-  if (giftCardDeclined(text)) return "";
+  if (giftCardDeclined(text) || looksLikeOrderConfirm(text) || isPriceQuestion(text)) return giftCardDeclined(text) ? "" : null;
   let value = String(text || "");
   value = value.replace(/\+?\d[\d\s-]{6,20}\d/g, " ");
   value = value.replace(/\b\d{1,2}:\d{2}\b/g, " ");
@@ -394,13 +394,13 @@ function closedLine(now) {
 
 function deliveryAsk(now, order) {
   const when = afterClose(now)
-    ? "The order will be attended to from " + comingDelivery(now) + "."
-    : "The order will be delivered today, during business hours.";
+    ? "Delivery starts from " + comingDelivery(now) + "."
+    : "It'll be delivered today.";
   const missing = [];
   if (!order.recipient) missing.push("the recipient's mobile number");
   if (!order.deliveryTime) missing.push("the time you would like it delivered");
   if (!missing.length) return when;
-  return when + " Kindly share " + joinAnd(missing) + ".";
+  return when + " Could you share " + joinAnd(missing) + "?";
 }
 
 function asapLine(now) {
@@ -409,21 +409,28 @@ function asapLine(now) {
 }
 
 function giftAskText(order) {
-  const lines = ["Okay, great, that sounds good."];
+  const lines = [];
   if (order.productName) {
     const price = order.priceQar ? " (QAR " + order.priceQar + ")" : "";
     lines.push(order.productName + " is available" + price + ".");
   }
-  lines.push("We can process the order for you, but I'd like to get some details to process the order. Would you like to have a gift card message sent across, please?");
+  lines.push("Would you like to have a gift card message sent across?");
   return lines.join(" ");
 }
 
+function priceQuoteText(order) {
+  const name = order.productName || "That arrangement";
+  const cost = order.priceQar ? name + " is QAR " + order.priceQar + "." : name + " is available.";
+  return cost + " Would you like to order it?";
+}
+
 function paymentSoonText(order, now) {
-  const lines = [PAYMENT_SOON];
-  if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime)) lines.push(asapLine(now));
-  else if (afterClose(now)) lines.push("The order will be attended to from " + comingDelivery(now) + ".");
-  else if (order.deliveryTime) lines.push("The order will be delivered today, during business hours, at " + order.deliveryTime + ".");
-  else lines.push("The order will be delivered today, during business hours.");
+  const lines = [];
+  if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime) && !afterClose(now)) lines.push(asapLine(now));
+  else if (afterClose(now)) lines.push("Delivery starts from " + comingDelivery(now) + ".");
+  else if (order.deliveryTime) lines.push("It'll be delivered today at " + order.deliveryTime + ".");
+  else lines.push("It'll be delivered today.");
+  lines.push(PAYMENT_SOON);
   return lines.join("\n");
 }
 
@@ -501,6 +508,17 @@ function isGreetingOnly(text) {
 
 function isYes(text) {
   return /^(?:yes|yeah|yep|yup|sure|ok|okay|please)[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function isPriceQuestion(text) {
+  return /\b(?:how much|what(?:'s| is) the price|price of|what does .{0,40} cost)\b/i.test(String(text || ""));
+}
+
+function looksLikeOrderConfirm(text) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (!value || value.length > 80) return false;
+  if (isYes(value)) return true;
+  return /^(?:ok(?:ay)?[,!]?\s+)?(?:i(?:'ll| will) take (?:it|that|this|the \w+)|i want (?:it|that|this|the \w+)|i(?:'d| would) like (?:it|that|this|the \w+)|can i get (?:it|that|the \w+)|yes(?: please)?)[.!\s]*$/i.test(value);
 }
 
 function wantsGeneralOrder(text) {
@@ -667,7 +685,7 @@ function resolveTurn(input) {
       const remembered = rememberLogistics(order, text);
       return logisticsReply(order, tone, remembered.asap);
     }
-    if (isYes(text)) return sendDecision(order, withTone("Kindly type the gift card message.", tone));
+    if (isYes(text) || looksLikeOrderConfirm(text)) return sendDecision(order, withTone("Kindly type the gift card message.", tone));
     const card = giftCardFromMessage(text, order) || clipText(text, 500);
     if (card && !isYes(card)) order.giftCard = card;
     order.stage = "details";
@@ -675,8 +693,8 @@ function resolveTurn(input) {
     return logisticsReply(order, tone, remembered.asap);
   }
 
-  if (order.stage === "gift-ask" || (order.productName && order.giftCard === null && order.stage !== "details")) {
-    if (giftCardDeclined(text) || (order.stage === "gift-ask" && /\bno\b/i.test(text) && text.length < 40)) {
+  if (order.stage === "gift-ask" || (order.productName && order.giftCard === null && order.stage !== "details" && order.stage !== "quoted" && order.stage !== "browsing" && order.stage !== "greeted" && order.stage !== "ask-item")) {
+    if (giftCardDeclined(text) || (order.stage === "gift-ask" && /\bno\b/i.test(text) && text.length < 40 && !looksLikeOrderConfirm(text))) {
       order.giftCard = "";
       order.stage = "details";
       const remembered = rememberLogistics(order, text);
@@ -686,14 +704,19 @@ function resolveTurn(input) {
       order.stage = "gift-text";
       return sendDecision(order, withTone("Kindly type the gift card message.", tone));
     }
+    if (looksLikeOrderConfirm(text) || isPriceQuestion(text)) {
+      order.stage = "gift-ask";
+      return sendDecision(order, withTone(giftAskText(order), tone));
+    }
+    const card = giftCardFromMessage(text, order);
+    if (card) {
+      order.giftCard = card;
+      order.stage = "details";
+      const remembered = rememberLogistics(order, text);
+      return logisticsReply(order, tone, remembered.asap);
+    }
     if (order.stage === "gift-ask") {
-      const card = giftCardFromMessage(text, order);
-      if (card) {
-        order.giftCard = card;
-        order.stage = "details";
-        const remembered = rememberLogistics(order, text);
-        return logisticsReply(order, tone, remembered.asap);
-      }
+      return sendDecision(order, withTone(giftAskText(order), tone));
     }
   }
 
@@ -707,19 +730,39 @@ function resolveTurn(input) {
     return logisticsReply(order, tone, remembered.asap);
   }
 
-  if (wantsToBrowse(text) && !input.hasImage) {
+  if (wantsToBrowse(text) && !input.hasImage && !isPriceQuestion(text)) {
     order.stage = "browsing";
+    order.productName = "";
+    order.priceQar = null;
     return sendDecision(order, withTone(browseText(sampleArrangements(catalog)), tone));
+  }
+
+  if (isPriceQuestion(text) && !input.hasImage) {
+    const priced = findNamedProducts(text, catalog);
+    if (priced.length > 1) return sendDecision(order, withTone(whichText(priced), tone));
+    const product = priced[0] || lookupProduct(order.productName, catalog);
+    if (product) {
+      applyProduct(order, product);
+      order.stage = "quoted";
+      order.giftCard = null;
+      return sendDecision(order, withTone(priceQuoteText(order), tone));
+    }
+  }
+
+  if (order.stage === "quoted" && order.productName && looksLikeOrderConfirm(text) && !isPriceQuestion(text)) {
+    return startGift(order, tone);
   }
 
   const named = findNamedProducts(text, catalog);
   if (named.length > 1) return sendDecision(order, withTone(whichText(named), tone));
-  const hadProduct = Boolean(order.productName);
-  if (named.length === 1) applyProduct(order, named[0]);
-  const introduced = named.length === 1 && !hadProduct;
-  if (introduced || (order.productName && (wantsThis(text) || input.hasImage))) {
-    return startGift(order, tone);
+  if (named.length === 1) {
+    applyProduct(order, named[0]);
+    if (input.hasImage || wantsThis(text) || looksLikeOrderConfirm(text)) return startGift(order, tone);
+    order.stage = "quoted";
+    order.giftCard = null;
+    return sendDecision(order, withTone(priceQuoteText(order), tone));
   }
+  if (order.productName && (wantsThis(text) || input.hasImage)) return startGift(order, tone);
 
   if (!order.productName && !input.hasImage && wantsGeneralOrder(text)) {
     order.stage = "ask-item";
@@ -864,19 +907,53 @@ function validModel(value) {
   return /^[A-Za-z0-9._:-]{1,80}$/.test(text) ? text : DEFAULT_MODEL;
 }
 
+const FEW_SHOTS = [
+  "Customer: Hello",
+  "Grafton: Hello, good afternoon",
+  "Grafton: Would you like to order some flowers today?",
+  "",
+  "Customer: What do you have?",
+  "Grafton: I can name a few, and there are more on the website.",
+  "Grafton: Would you like to see some?",
+  "",
+  "Customer: How much is that one?",
+  "Grafton: It's the catalog price.",
+  "Grafton: Would you like to order it?",
+  "",
+  "Customer: I'll take it",
+  "Grafton: Lovely.",
+  "Grafton: Would you like a gift card message with it?",
+  "",
+  "Customer: Happy birthday Sara",
+  "Grafton: Lovely message for Sara.",
+  "Grafton: Could you share the recipient's mobile number, and what time you'd like it today?",
+  "",
+  "Customer: Around 6 pm, as soon as you can",
+  "Grafton: Around 6 pm today works. We usually need about 90 minutes, and we'll try to be quicker.",
+  "Grafton: I'll send a payment link in a moment. It's active for 15 minutes, and we'll start once it's paid."
+].join("\n");
+
 const WORDING_PROMPT = [
   "You write Grafton Flowers WhatsApp replies. The shop is in Qatar.",
-  "Voice: warm, short, polite, like British and Gulf customer service. Use Kindly and Okay, great when it fits. Few or no emojis. No markdown.",
-  "Answer the customer's latest question first when they asked something, then move the step forward.",
-  "The required meaning is mandatory. Do not skip a required question. Do not ask for a delivery date. Do not ask for a detail the step does not need.",
-  "Use only catalog names and their exact QAR prices. Use only https://graftonflowersqatar.com/ and the Instagram page if the step mentions them.",
+  "Write like a friendly florist on WhatsApp: warm, short, polite, contractions, plain words. Vary the phrasing.",
+  "The required meaning is what the reply must cover, not the text to copy. Say it in your own words.",
+  "Usually one or two short messages. A third message is only for listing arrangements.",
+  "Do not put an exclamation mark after every greeting. Do not open every message with Okay, great.",
+  "Do not write Kindly with a comma after it. Do not say during business hours. Do not say We can process the order for you.",
+  "Acknowledge what the customer just said, then move one step forward. If a gift card names someone, you can use that name, and a nice card can be called a lovely message. Confirm their delivery time in plain words, such as around 6 pm today.",
+  "Do not repeat a question already asked in the recent Grafton messages. If a detail is already answered, do not ask for it again.",
+  "Do not ask for a delivery date. Do not ask for a detail this step does not need.",
+  "Use only catalog names and their exact QAR prices. The examples below show the voice, not prices. Use only https://graftonflowersqatar.com/ and the Instagram page if the step mentions them.",
   "Never write a payment link, checkout URL, discount, coupon, or sold-out claim. There is no physical shop.",
   "From 9 PM until 8 AM Qatar time the shop is closed and delivery starts at 10 AM on the coming morning. Do not promise delivery tonight while closed.",
-  "Return JSON only: {\"messages\":[\"short line\",\"optional second\",\"optional third\"]}. One to three short messages."
+  "Examples:",
+  FEW_SHOTS,
+  "Return JSON only: {\"messages\":[\"short line\",\"optional second\"]}. One to three short messages."
 ].join("\n");
 
 const NAME_STOP = new Set([
   "hello", "okay", "kindly", "qatar", "would", "please", "these", "there", "what", "delivery",
+  "lovely", "around", "usually", "quicker", "works", "sara", "could", "share",
   "today", "tomorrow", "morning", "evening", "afternoon", "grafton", "unfortunately", "available",
   "message", "mobile", "number", "order", "flowers", "bouquet", "great", "sure", "noted", "closed",
   "moment", "website", "arrangements", "arrangement", "standard", "minutes", "payment", "link", "active",
@@ -918,11 +995,11 @@ function buildWordingRequest(input) {
     messages: [
       {
         role: "system",
-        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". Shop is " + (closed ? "closed" : "open") + ". Coming delivery: " + (closed ? comingDelivery(now) : "today during business hours") + ".\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
+        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". Shop is " + (closed ? "closed" : "open") + ". Coming delivery: " + (closed ? comingDelivery(now) : "today") + ".\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
       },
       {
         role: "user",
-        content: (lines.join("\n") || "Customer: (empty)") + "\n\nStep: write the reply.\nRequired meaning:\n" + String(input.template || "") + "\n\nReturn JSON only."
+        content: (lines.join("\n") || "Customer: (empty)") + "\n\nRecent Grafton messages are above. Do not repeat them.\nRequired meaning, in your own words:\n" + String(input.template || "") + "\n\nReturn JSON only."
       }
     ]
   };
@@ -944,6 +1021,7 @@ function wordingStep(template) {
   if (/physical store/i.test(text)) return "shop";
   if (/type your message/i.test(text)) return "voice";
   if (/just been some time/i.test(text)) return "nudge";
+  if (/would you like to order it/i.test(text)) return "quote";
   if (/What would you like to order\?/i.test(text)) return "ask-order";
   if (/90 minutes/i.test(text)) return "asap";
   if (/closed at the moment/i.test(text)) return "closed";
@@ -961,6 +1039,7 @@ function conveysStep(template, body) {
     "gift-text": /gift card/i,
     payment: /15 minutes/i,
     unavailable: /unavailable/i,
+    quote: /would you like to order/i,
     "ask-order": /what would you like to order/i,
     asap: /90 minutes/i,
     closed: /closed/i,
@@ -981,16 +1060,32 @@ function conveysStep(template, body) {
   return extra.every((pattern) => pattern.test(body));
 }
 
-function unknownArrangement(text, catalog) {
+function unknownArrangement(text, catalog, allowedText) {
   const words = String(text || "").match(/\b[A-Z][a-z]{3,}\b/g) || [];
   const known = new Set((catalog || []).map((product) => product.name.toLowerCase()));
+  const allowed = String(allowedText || "");
   for (const word of words) {
     const lower = word.toLowerCase();
     if (NAME_STOP.has(lower) || known.has(lower)) continue;
     if ((catalog || []).some((product) => product.name.toLowerCase().split(/\s+/).indexOf(lower) !== -1)) continue;
+    if (new RegExp("\\b" + escapeRegExp(word) + "\\b").test(allowed)) continue;
     return word;
   }
   return "";
+}
+
+function paymentBubbleOrder(messages, template) {
+  if (!/90 minutes/i.test(template) || !/15 minutes/i.test(template)) return "";
+  const soon = messages.findIndex((item) => /90 minutes/i.test(item));
+  const pay = messages.findIndex((item) => /15 minutes/i.test(item));
+  if (soon < 0 || pay < 0 || soon >= pay || pay !== messages.length - 1) return "validation_step";
+  return "";
+}
+
+function allowsThree(template) {
+  const lines = String(template || "").split(/\n/).filter(Boolean);
+  if (lines.length >= 3) return true;
+  return ((String(template || "").match(/QAR\s*\d+/gi) || []).length >= 2);
 }
 
 function pricesMatch(text, catalog) {
@@ -1023,21 +1118,26 @@ function validateWording(messages, spec) {
   const catalog = Array.isArray(spec && spec.catalog) ? spec.catalog : [];
   const template = spec && spec.template ? String(spec.template) : "";
   const now = spec && spec.now instanceof Date ? spec.now : new Date();
+  const allowed = template + "\n" + (Array.isArray(spec && spec.transcript) ? spec.transcript.map((item) => item && item.text).join("\n") : "");
   if (!Array.isArray(messages) || !messages.length || messages.length > 3) return { ok: false, reason: "invalid_json" };
+  if (messages.length === 3 && !allowsThree(template)) return { ok: false, reason: "validation_length" };
   const clean = [];
   for (const message of messages) {
     const text = typeof message === "string" ? message.trim() : "";
     if (!text || text.length > 420) return { ok: false, reason: "validation_length" };
     if (containsPaymentLink(text) || !isSafeBotText(text)) return { ok: false, reason: "validation_link" };
     if (/\b(?:discount|coupon|%\s*off|promo code|sold-?out)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
+    if (/\bduring business hours\b/i.test(text) || /\bkindly\s*,/i.test(text) || /\bwe can process the order\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
     if (/\bunavailable\b/i.test(text) && !/\bunavailable\b/i.test(template)) return { ok: false, reason: "validation_step" };
     if (/\b(?:we have a (?:physical )?store|visit our shop|our shop is at)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
-    if (unknownArrangement(text, catalog)) return { ok: false, reason: "validation_name" };
+    if (unknownArrangement(text, catalog, allowed)) return { ok: false, reason: "validation_name" };
     if (!pricesMatch(text, catalog)) return { ok: false, reason: "validation_price" };
     if (contradictsHours(text, template, now)) return { ok: false, reason: "validation_closed" };
     clean.push(text);
   }
   if (!conveysStep(template, clean.join("\n"))) return { ok: false, reason: "validation_step" };
+  const orderReason = paymentBubbleOrder(clean, template);
+  if (orderReason) return { ok: false, reason: orderReason };
   return { ok: true, messages: clean };
 }
 

@@ -1138,7 +1138,7 @@ function createServer(options = {}) {
         return fallback;
       }
       const messages = bot.parseWordingMessages(bot.completionText(result.body));
-      const check = bot.validateWording(messages, { template, catalog, now });
+      const check = bot.validateWording(messages, { template, catalog, now, transcript });
       if (!check.ok) {
         console.error("bot wording fallback: " + check.reason);
         return fallback;

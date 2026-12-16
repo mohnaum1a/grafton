@@ -88,7 +88,7 @@ test("an available arrangement asks about a gift card before the mobile number",
   assert.equal(asked.mode, "bot");
   assert.match(asked.text, /Hello, good afternoon/);
   assert.match(asked.text, /Pastel is available \(QAR 460\)/);
-  assert.match(asked.text, /Would you like to have a gift card message sent across, please\?/);
+  assert.match(asked.text, /Would you like to have a gift card message sent across\?/);
   assert.doesNotMatch(asked.text, /recipient's mobile number|delivery date|\bdate\b/i);
   assert.equal(bot.containsPaymentLink(asked.text), false);
   assert.equal(asked.order.productName, "Pastel");
@@ -102,7 +102,8 @@ test("declining the card and giving a mobile and time waits for a person to send
   assert.match(declined.text, /Okay, noted/);
   assert.match(declined.text, /mobile number/);
   assert.match(declined.text, /time you would like it delivered/);
-  assert.match(declined.text, /during business hours/);
+  assert.match(declined.text, /delivered today/);
+  assert.doesNotMatch(declined.text, /during business hours/);
   assert.equal(declined.order.giftCard, "");
   assert.doesNotMatch(declined.text, /https?:\/\//);
   assert.doesNotMatch(declined.text, /\bdate\b/i);
@@ -119,7 +120,10 @@ test("declining the card and giving a mobile and time waits for a person to send
   assert.match(ready.text, /send you a payment link over/);
   assert.match(ready.text, /active for 15 minutes/);
   assert.match(ready.text, /preparation of the arrangement can start/);
-  assert.match(ready.text, /during business hours, at 5 pm/);
+  assert.match(ready.text, /today at 5 pm/);
+  assert.doesNotMatch(ready.text, /during business hours/);
+  const readyParts = ready.text.split(/\n+/);
+  assert.match(readyParts[readyParts.length - 1], /15 minutes/);
   assert.doesNotMatch(ready.text, /https?:\/\/|\bdate\b/i);
   assert.equal(bot.containsPaymentLink(ready.text), false);
   assert.equal(ready.waitingPayment, true);
@@ -298,6 +302,97 @@ test("a gift card yes waits for the message, and as soon as possible mentions 90
   assert.match(asap.text, /as soon as possible/);
   assert.match(asap.text, /active for 15 minutes/);
   assert.doesNotMatch(asap.text, /https?:\/\/|\bdate\b/i);
+  const asapParts = asap.text.split(/\n+/);
+  const soonAt = asapParts.findIndex((line) => /90 minutes/.test(line));
+  const payAt = asapParts.findIndex((line) => /15 minutes/.test(line));
+  assert.ok(soonAt >= 0 && payAt > soonAt);
+  assert.equal(payAt, asapParts.length - 1);
+});
+
+test("a price question quotes the arrangement and a later yes asks about the gift card", () => {
+  const now = new Date("2026-12-16T12:30:00.000Z");
+  const listed = turn({ text: "yes what do you have", now, firstReply: false, order: { stage: "greeted" } });
+  assert.equal(listed.order.stage, "browsing");
+  assert.match(listed.text, /These are available/);
+  assert.doesNotMatch(listed.text, /gift card/);
+
+  const quote = turn({ text: "how much is Pearl", now, firstReply: false, order: { stage: "browsing" } });
+  assert.equal(quote.order.stage, "quoted");
+  assert.equal(quote.order.productName, "Pearl");
+  assert.equal(quote.order.giftCard, null);
+  assert.match(quote.text, /Pearl is QAR 550/);
+  assert.match(quote.text, /Would you like to order it\?/);
+  assert.doesNotMatch(quote.text, /gift card|recipient's mobile/i);
+
+  const take = turn({ text: "ok I will take it", order: quote.order, firstReply: false, now });
+  assert.equal(take.order.stage, "gift-ask");
+  assert.match(take.text, /gift card/i);
+  assert.doesNotMatch(take.text, /recipient's mobile/);
+
+  const still = turn({ text: "ok I will take it", order: take.order, firstReply: false, now });
+  assert.equal(still.order.stage, "gift-ask");
+  assert.equal(still.order.giftCard, null);
+  assert.match(still.text, /gift card/i);
+
+  const declined = turn({ text: "no card needed", order: take.order, firstReply: false, now });
+  assert.equal(declined.order.giftCard, "");
+  assert.equal(declined.order.stage, "details");
+  assert.match(declined.text, /mobile/);
+  assert.doesNotMatch(declined.text, /gift card message sent across/);
+
+  const cruz = turn({ text: "Can I get the Cruz", now, firstReply: false });
+  assert.equal(cruz.order.stage, "gift-ask");
+  assert.match(cruz.text, /Cruz is available \(QAR 340\)/);
+  assert.match(cruz.text, /gift card/i);
+  assert.doesNotMatch(cruz.text, /Kindly,/);
+
+  const timed = turn({
+    text: "55512345, around 6pm",
+    order: { productName: "Cruz", priceQar: 340, giftCard: "", stage: "details" },
+    firstReply: false,
+    now
+  });
+  assert.match(timed.text, /today at 6 pm/);
+  assert.doesNotMatch(timed.text, /during business hours/);
+  const timedParts = timed.text.split(/\n+/);
+  assert.match(timedParts[timedParts.length - 1], /15 minutes/);
+});
+
+test("the payment message stays after the 90 minute line", () => {
+  const now = new Date("2026-12-16T12:30:00.000Z");
+  const asap = turn({
+    text: "33445566 asap",
+    order: { productName: "Pearl", priceQar: 550, giftCard: "", stage: "details" },
+    firstReply: false,
+    now
+  });
+  const parts = asap.text.split(/\n+/);
+  const soonAt = parts.findIndex((line) => /90 minutes/.test(line));
+  const payAt = parts.findIndex((line) => /15 minutes/.test(line));
+  assert.ok(soonAt >= 0 && payAt > soonAt);
+  assert.equal(payAt, parts.length - 1);
+  const template = asap.text;
+  const reversed = bot.validateWording([
+    "I'll send a payment link over. It's active for 15 minutes.",
+    "We usually need about 90 minutes."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(reversed.ok, false);
+  assert.equal(reversed.reason, "validation_step");
+  const natural = bot.validateWording([
+    "We usually need about 90 minutes, and we'll try to be quicker.",
+    "I'll send a payment link over in a moment. It's active for 15 minutes, and we'll start once it's paid."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(natural.ok, true);
+  const stiff = bot.validateWording([
+    "We can process the order for you during business hours. Kindly, share a time. The link is active for 15 minutes."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(stiff.ok, false);
+  const request = bot.buildWordingRequest({ model: "", transcript: [{ from: "agent", text: "Pearl is QAR 550." }], template, catalog: CATALOG, now });
+  const prompt = JSON.stringify(request);
+  assert.match(prompt, /not the text to copy|in your own words/);
+  assert.match(prompt, /Would you like a gift card message with it/);
+  assert.match(prompt, /around 6 pm today/);
+  assert.match(prompt, /Pearl is QAR 550/);
 });
 
 test("the shop is closed from 9 PM until 8 AM Qatar time", () => {

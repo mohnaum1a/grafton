@@ -1817,7 +1817,9 @@ test("collected order details wait for a person and an old message is not answer
     assert.match(timeText, /send you a payment link over/);
     assert.match(timeText, /active for 15 minutes/);
     assert.match(timeText, /preparation of the arrangement can start/);
-    assert.match(timeText, /during business hours, at 5 pm/);
+    assert.match(timeText, /today at 5 pm/);
+    assert.doesNotMatch(timeText, /during business hours/);
+    assert.match(seen[seen.length - 1], /15 minutes/);
     assert.doesNotMatch(timeText, /https?:\/\/|\bdate\b/i);
 
     const paused = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
@@ -2190,13 +2192,11 @@ test("five conversations use the model wording when it matches the step", async 
   ];
   const notedReply = [
     "Okay, noted.",
-    "Kindly share the recipient's mobile number and the time you would like it delivered.",
-    "The order will be delivered today, during business hours."
+    "Could you share the recipient's mobile number and the time you would like it delivered? It'll be delivered today."
   ];
   const paymentReply = [
-    "Okay, now that we have the details, I'm just going to send you a payment link over. Please note that the payment link will be active for 15 minutes.",
-    "Once the payment is done, the order can be confirmed and preparation of the arrangement can start.",
-    "Okay, sure, but we do have a standard delivery time of 90 minutes, but we will try and deliver it as soon as possible."
+    "We usually need about 90 minutes, and we'll try to be quicker.",
+    "I'll send a payment link over in a moment. It's active for 15 minutes, and preparation can start once it's paid."
   ];
   const closedReply = [
     "Hello, good evening.",
@@ -2262,12 +2262,75 @@ test("five conversations use the model wording when it matches the step", async 
     await send("97455551515", "ex-closed", "Hi");
     assert.deepEqual(seen.splice(0), closedReply);
 
-    assert.ok(asked.some((item) => item.includes("Customer: Hi I want to order flowers") && item.includes("Required meaning:") && item.includes("What would you like to order?")));
-    assert.ok(asked.some((item) => item.includes("Required meaning:") && item.includes("gift card message sent across")));
-    assert.ok(asked.some((item) => item.includes("15 minutes") && item.includes("90 minutes")));
+    assert.ok(asked.some((item) => item.includes("Customer: Hi I want to order flowers") && item.includes("Required meaning") && item.includes("What would you like to order?")));
+    assert.ok(asked.some((item) => item.includes("Required meaning") && item.includes("gift card message sent across")));
+    assert.ok(asked.some((item) => item.includes("15 minutes") && item.includes("90 minutes") && item.indexOf("90 minutes") < item.indexOf("15 minutes")));
     assert.ok(asked.some((item) => item.includes("10 AM tomorrow")));
     assert.ok(asked.some((item) => item.includes("unavailable at the moment")));
     assert.equal(asked.some((item) => /pay\.example|checkout|order_id|access=/.test(item)), false);
     assert.equal(seen.length, 0);
+  });
+});
+
+test("a price question waits for a yes, and the 90 minute line comes before payment", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T12:30:00.000Z");
+  const quoteReply = ["Pearl is QAR 550.", "Would you like to order it?"];
+  const giftReply = ["Pearl is available (QAR 550).", "Would you like a gift card message with it?"];
+  const cruzReply = ["Cruz is available (QAR 340).", "Would you like a gift card message with it?"];
+  const notedReply = ["No card, got it.", "Could you share the recipient's mobile number and the time you'd like it delivered?"];
+  const asapReply = [
+    "We usually need about 90 minutes, and we'll try to be quicker.",
+    "I'll send a payment link over in a moment. It's active for 15 minutes, and we'll start once it's paid."
+  ];
+  const timedReply = [
+    "Around 6 pm today works.",
+    "I'll send a payment link over. It's active for 15 minutes, and we'll start once it's paid."
+  ];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload.text.body);
+      return acceptedGraph("wamid.FLOW");
+    },
+    openaiRequest: (info) => {
+      const content = info.payload.messages[1].content;
+      const marker = "Required meaning, in your own words:\n";
+      const meaning = content.slice(content.indexOf(marker) + marker.length);
+      let messages = quoteReply;
+      if (/15 minutes/.test(meaning) && /90 minutes/.test(meaning)) messages = asapReply;
+      else if (/15 minutes/.test(meaning)) messages = timedReply;
+      else if (/would you like to order it/i.test(meaning)) messages = quoteReply;
+      else if (/Cruz is available/.test(meaning)) messages = cruzReply;
+      else if (/gift card/i.test(meaning)) messages = giftReply;
+      else if (/mobile number/i.test(meaning)) messages = notedReply;
+      return modelBody(JSON.stringify({ messages }));
+    }
+  }, async (port) => {
+    const send = (phone, id, body) => req(port, "POST", "/webhook", recentPayload(phone, id, {
+      type: "text",
+      text: { body }
+    }, now));
+    await send("97455551616", "p1", "how much is Pearl");
+    assert.deepEqual(seen.splice(0), quoteReply);
+    await send("97455551616", "p2", "ok I will take it");
+    assert.deepEqual(seen.splice(0), giftReply);
+    await send("97455551616", "p3", "no card needed");
+    assert.deepEqual(seen.splice(0), notedReply);
+    await send("97455551616", "p4", "33445566 asap");
+    assert.deepEqual(seen.splice(0), asapReply);
+
+    await send("97455551717", "c1", "Can I get the Cruz");
+    assert.deepEqual(seen.splice(0), cruzReply);
+    await send("97455551717", "c2", "no card needed");
+    assert.deepEqual(seen.splice(0), notedReply);
+    await send("97455551717", "c3", "55512345, around 6pm");
+    assert.deepEqual(seen.splice(0), timedReply);
   });
 });
