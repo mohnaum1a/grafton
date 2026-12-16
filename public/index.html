@@ -4,11 +4,11 @@
 <link rel="icon" href="/icon.png">
 <link rel="stylesheet" href="/style.css"></head>
 <body>
-<div class="sample-banner">Sample chats are placeholders. WhatsApp messages sent to +974 3348 9933 appear here after this inbox receives them. A reply in a WhatsApp chat is sent from that number. This page requires the inbox password.</div>
+<div class="sample-banner">Sample chats are placeholders. WhatsApp messages sent to +974 3348 9933 appear here after this inbox receives them. A reply in a WhatsApp chat is sent from that number. Team members sign in with their own username and password. The owner login still requires the inbox password.</div>
 <div class="app">
   <aside class="sidebar">
     <header class="side-head">
-      <div><h1>Grafton Flowers</h1><div class="sub">Team inbox · WhatsApp customer replies</div></div>
+      <div><h1>Grafton Flowers</h1><div class="sub" id="who">Team inbox · WhatsApp customer replies</div></div>
       <button id="resetBtn" class="ghost small" title="Restore the sample conversations">Reset sample</button>
     </header>
     <div class="filters" id="filters">
@@ -17,6 +17,12 @@
       <button data-f="bot">Bot</button>
       <button data-f="human">Human</button>
       <button data-f="whatsapp">WhatsApp</button>
+    </div>
+    <div class="filters" id="labelFilters" aria-label="Filter by label">
+      <button type="button" data-label="Product question">Product question</button>
+      <button type="button" data-label="Order help">Order help</button>
+      <button type="button" data-label="Payment">Payment</button>
+      <button type="button" data-label="Complaint">Complaint</button>
     </div>
     <ul id="chatList" class="chat-list"></ul>
     <div class="side-links"><a href="/privacy">Privacy</a><a href="/data-deletion">Data deletion</a></div>

@@ -1,13 +1,19 @@
 (function () {
   const KEY = "grafton-inbox-sample-v1";
+  const STARTER_LABELS = ["Product question", "Order help", "Payment", "Complaint"];
   let chats = load();
   let received = [];
   let lastPayload = "";
   let selected = parseSelected();
   let filter = "all";
+  let labelFilter = "";
   let sendingConfigured = false;
   let replyInFlight = false;
+  let chatInFlight = false;
   let focusAfter = null;
+  let me = null;
+  let staffList = [];
+  let labelCatalog = STARTER_LABELS.slice();
   const paymentLink = /^https?:\/\/\S+\.\S+$/i;
   const $ = (id) => document.getElementById(id);
 
@@ -30,7 +36,8 @@
   function previewOf(m) {
     if (!m) return "";
     if (m.from === "system") return m.text || "";
-    const prefix = m.from === "customer" ? "" : "You: ";
+    const who = m.from === "agent" && m.staffName ? m.staffName : "";
+    const prefix = m.from === "customer" ? "" : (who ? who + ": " : "You: ");
     return prefix + (m.link ? "Payment link sent" : (m.text || ""));
   }
   function parseSelected() {
@@ -47,11 +54,32 @@
   function push(c, from, text, extra) { c.messages.push(Object.assign({ from, text, t: Date.now() }, extra || {})); }
 
   function inFilter(c) {
+    if (labelFilter) {
+      return c.source === "whatsapp" && Array.isArray(c.labels) && c.labels.indexOf(labelFilter) !== -1;
+    }
     if (filter === "all") return true;
     if (filter === "whatsapp") return c.source === "whatsapp";
-    if (c.source === "whatsapp") return false;
     if (filter === "needs") return needsHuman(c);
-    return filter === c.mode;
+    if (filter === "bot" || filter === "human") return (c.mode === "human" ? "human" : "bot") === filter;
+    return false;
+  }
+
+  function renderWho() {
+    const el = $("who");
+    if (!el) return;
+    if (me && me.name) {
+      el.textContent = "Signed in as " + me.name;
+      el.classList.add("signed-in");
+    }
+  }
+
+  function renderLabelFilters() {
+    const el = $("labelFilters");
+    if (!el) return;
+    const names = labelCatalog.length ? labelCatalog : STARTER_LABELS;
+    el.innerHTML = names.map((name) =>
+      '<button type="button" data-label="' + esc(name) + '"' + (labelFilter === name ? ' class="active"' : "") + ">" + esc(name) + "</button>"
+    ).join("");
   }
 
   function renderList() {
@@ -59,20 +87,26 @@
     $("chatList").innerHTML = items.map((c) => {
       const l = last(c);
       const wa = c.source === "whatsapp";
+      const mode = c.mode === "human" ? "human" : "bot";
+      const labels = wa && Array.isArray(c.labels) ? c.labels : [];
       return '<li class="chat-item' + (c.id === selected ? " selected" : "") + '" data-id="' + esc(c.id) + '" data-source="' + (wa ? "whatsapp" : "sample") + '">' +
         '<div class="row"><span class="chat-name">' + esc(c.name) + ' <span class="chat-time">' + esc(c.phone) + '</span></span><span class="chat-time">' + fmt(l.t) + '</span></div>' +
         '<div class="chat-prev">' + esc(previewOf(l)) + '</div>' +
-        '<div class="badges"><span class="badge ' + (wa ? "wa" : c.mode) + '">' + (wa ? "WhatsApp" : (c.mode === "bot" ? "Bot" : "Human")) + '</span>' +
+        '<div class="badges">' +
+        (wa ? '<span class="badge wa">WhatsApp</span>' : "") +
+        '<span class="badge ' + mode + '">' + (mode === "bot" ? "Bot" : "Human") + "</span>" +
+        (wa ? '<span class="badge assign">' + esc(c.assigneeName || "Unassigned") + "</span>" : "") +
+        labels.map((name) => '<span class="badge label">' + esc(name) + "</span>").join("") +
         (!wa && needsHuman(c) ? '<span class="badge pay">Payment stage</span>' : "") +
-        (!wa && c.unread ? '<span class="unread">' + esc(c.unread) + '</span>' : "") + '</div></li>';
-    }).join("") || '<li class="chat-item static">' + (filter === "whatsapp" ? "No WhatsApp messages received yet." : "No chats in this filter.") + '</li>';
+        (!wa && c.unread ? '<span class="unread">' + esc(c.unread) + "</span>" : "") + "</div></li>";
+    }).join("") || '<li class="chat-item static">' + (labelFilter ? "No chats with this label." : filter === "whatsapp" ? "No WhatsApp messages received yet." : "No chats in this filter.") + "</li>";
   }
 
   function messageHtml(c, m) {
-    if (m.from === "system") return '<div class="msg system">' + esc(m.text) + '</div>';
-    const who = { customer: c.name, bot: "Bot", agent: "Agent" }[m.from] || c.name;
-    const body = m.link ? 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + '</a>' : esc(m.text);
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + '"><div class="who">' + esc(who) + '</div>' + body + '<div class="time">' + fmt(m.t) + '</div></div>';
+    if (m.from === "system") return '<div class="msg system">' + esc(m.text) + "</div>";
+    const who = m.from === "agent" ? (m.staffName || "Agent") : ({ customer: c.name, bot: "Bot" }[m.from] || c.name);
+    const body = m.link ? 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>" : esc(m.text);
+    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {
@@ -81,16 +115,57 @@
     const replyErr = opts.replyError ? '<div class="err" id="replyErr"></div>' : "";
     return '<div class="composer">' +
       '<div class="pay-box' + highlight + '"><label for="payUrl">Send manual payment link</label>' +
-      '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link, e.g. https://example.com/pay/sample"' + off + '><button class="green" id="sendPay"' + off + '>Send payment link</button></div><div class="err" id="payErr"></div></div>' +
-      '<div><label for="reply">Reply</label><div class="line"><textarea id="reply" placeholder="Type a reply (Enter to send, Shift+Enter for a new line)"' + off + '></textarea><button class="primary" id="sendReply"' + off + '>Send</button></div>' + replyErr + '</div></div>';
+      '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link, e.g. https://example.com/pay/sample"' + off + '><button class="green" id="sendPay"' + off + ">Send payment link</button></div><div class=\"err\" id=\"payErr\"></div></div>" +
+      "<div><label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"Type a reply (Enter to send, Shift+Enter for a new line)\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
+  }
+
+  function modeControls(human) {
+    return '<div class="controls"><div class="seg" role="group" aria-label="Chat handler">' +
+      '<button class="bot' + (!human ? " on" : "") + '" data-mode="bot">Bot</button>' +
+      '<button class="human' + (human ? " on" : "") + '" data-mode="human">Human</button></div>' +
+      (human ? '<button class="ghost" id="handBack">Hand back to bot</button>' : "") + "</div>";
+  }
+
+  function metaHtml(c) {
+    const staff = staffList.length ? staffList : [
+      { id: "staff1", name: "Ironman" },
+      { id: "staff2", name: "Aquaman" },
+      { id: "staff3", name: "Wolverine" },
+      { id: "staff4", name: "Hulk" }
+    ];
+    const applied = Array.isArray(c.labels) ? c.labels : [];
+    const options = '<option value="">Unassigned</option>' + staff.map((member) =>
+      '<option value="' + esc(member.id) + '"' + (c.assignee === member.id ? " selected" : "") + ">" + esc(member.name) + "</option>"
+    ).join("");
+    const chips = applied.map((name) =>
+      '<button type="button" class="badge label" data-remove-label="' + esc(name) + '" title="Remove label">' + esc(name) + " ×</button>"
+    ).join("");
+    const catalog = labelCatalog.length ? labelCatalog : STARTER_LABELS;
+    const addOptions = '<option value="">Add label</option>' + catalog.filter((name) => applied.indexOf(name) === -1).map((name) =>
+      '<option value="' + esc(name) + '">' + esc(name) + "</option>"
+    ).join("");
+    return '<div class="chat-meta"><label class="assign-label">Assigned to <select id="assignee">' + options + "</select></label>" +
+      '<div class="label-row">' + chips + '<select id="addLabel">' + addOptions + "</select>" +
+      '<input id="newLabel" maxlength="40" placeholder="New label" aria-label="New label"><button type="button" class="ghost small" id="addCustomLabel">Add</button></div>' +
+      '<div class="err" id="chatErr"></div></div>';
   }
 
   function renderWhatsApp(c, el) {
+    const human = c.mode === "human";
     const via = sendingConfigured ? " · replies send from +974 3348 9933" : " · received message";
-    el.innerHTML = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge wa">WhatsApp</span></h2><div class="phone">' + esc(c.phone) + via + '</div></div></div>' +
-      '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + '</div>' +
-      (sendingConfigured ? "" : '<div class="locked">Sending is not configured.</div>') +
-      composerHtml({ enabled: sendingConfigured, replyError: true });
+    let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge wa">WhatsApp</span> <span class="badge ' + (human ? "human" : "bot") + '">' + (human ? "Human" : "Bot") + "</span></h2>" +
+      '<div class="phone">' + esc(c.phone) + via + "</div></div>" + modeControls(human) + "</div>";
+    html += metaHtml(c);
+    if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as ' + esc(me && me.name ? me.name : "a human") + ".</div>";
+    else html += '<div class="alert info">The bot is set for this chat. Switch to Human to reply. Handing a chat back to Bot does not send a WhatsApp message.</div>';
+    html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + "</div>";
+    if (!human) {
+      html += '<div class="locked">🤖 The bot is handling this chat. Switch to <b>Human</b> to reply or send a payment link.</div>';
+    } else {
+      if (!sendingConfigured) html += '<div class="locked">Sending is not configured.</div>';
+      html += composerHtml({ enabled: sendingConfigured, replyError: true });
+    }
+    el.innerHTML = html;
     const ms = $("msgs");
     ms.scrollTop = ms.scrollHeight;
   }
@@ -100,14 +175,11 @@
     if (!c) { el.innerHTML = '<div class="empty">Select a conversation</div>'; return; }
     if (c.source === "whatsapp") { renderWhatsApp(c, el); return; }
     const human = c.mode === "human";
-    let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge ' + c.mode + '">' + (human ? "Human" : "Bot") + '</span></h2><div class="phone">' + esc(c.phone) + ' · sample customer</div></div>' +
-      '<div class="controls"><div class="seg" role="group" aria-label="Chat handler">' +
-      '<button class="bot' + (!human ? " on" : "") + '" data-mode="bot">Bot</button>' +
-      '<button class="human' + (human ? " on" : "") + '" data-mode="human">Human</button></div>' +
-      (human ? '<button class="ghost" id="handBack">Hand back to bot</button>' : "") + '</div></div>';
-    if (needsHuman(c)) html += '<div class="alert">⚠ Payment stage: agent to send link' + (human ? "" : " — switch to Human to reply (the bot is paused in this chat once you take over)") + '</div>';
+    let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge ' + c.mode + '">' + (human ? "Human" : "Bot") + "</span></h2><div class=\"phone\">" + esc(c.phone) + " · sample customer</div></div>" +
+      modeControls(human) + "</div>";
+    if (needsHuman(c)) html += '<div class="alert">⚠ Payment stage: agent to send link' + (human ? "" : " — switch to Human to reply (the bot is paused in this chat once you take over)") + "</div>";
     else if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as a human.</div>';
-    html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + '</div>';
+    html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + "</div>";
     if (!human) {
       html += '<div class="locked">🤖 The bot is handling this chat. Switch to <b>Human</b> to reply or send a payment link.</div>';
     } else {
@@ -117,7 +189,7 @@
     const ms = $("msgs"); ms.scrollTop = ms.scrollHeight;
   }
 
-  function render() { renderList(); renderThread(); }
+  function render() { renderWho(); renderLabelFilters(); renderList(); renderThread(); }
 
   function setMode(c, mode) {
     if (!c || c.source === "whatsapp" || c.mode === mode) return;
@@ -156,7 +228,7 @@
     if (el) el.textContent = message;
   }
   async function deliverWhatsApp(c, text, link) {
-    if (!c || c.source !== "whatsapp" || typeof c.id !== "string" || replyInFlight) return;
+    if (!c || c.source !== "whatsapp" || c.mode !== "human" || typeof c.id !== "string" || replyInFlight) return;
     const errId = link ? "payErr" : "replyErr";
     if (link) {
       if (!paymentLink.test(text)) {
@@ -220,12 +292,45 @@
     deliverWhatsApp(c, input.value.trim(), true);
   }
 
+  async function updateChat(c, body) {
+    if (!c || c.source !== "whatsapp" || typeof c.id !== "string" || chatInFlight) return;
+    chatInFlight = true;
+    showSendError("chatErr", "");
+    try {
+      const r = await fetch("/api/chat", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ id: c.id }, body))
+      });
+      if (!r.ok) {
+        showSendError("chatErr", "That change was not saved.");
+        chatInFlight = false;
+        return;
+      }
+      await refreshReceived(true);
+    } catch (err) {
+      showSendError("chatErr", "That change was not saved.");
+    } finally {
+      chatInFlight = false;
+    }
+  }
+
   $("thread").addEventListener("click", (e) => {
     const c = byId(selected); if (!c) return;
     const t = e.target;
     if (c.source === "whatsapp") {
-      if (t.id === "sendReply") sendWhatsAppReply(c);
+      if (t.dataset.mode) updateChat(c, { mode: t.dataset.mode });
+      else if (t.id === "handBack") updateChat(c, { mode: "bot" });
+      else if (t.id === "sendReply") sendWhatsAppReply(c);
       else if (t.id === "sendPay") sendWhatsAppPay(c);
+      else if (t.dataset.removeLabel) updateChat(c, { removeLabel: t.dataset.removeLabel });
+      else if (t.id === "addCustomLabel") {
+        const input = $("newLabel");
+        const value = input ? input.value.trim() : "";
+        if (value) updateChat(c, { addLabel: value });
+      }
       return;
     }
     if (t.dataset.mode) setMode(c, t.dataset.mode);
@@ -233,11 +338,22 @@
     else if (t.id === "sendReply") sendReply(c);
     else if (t.id === "sendPay") sendPay(c);
   });
+  $("thread").addEventListener("change", (e) => {
+    const c = byId(selected);
+    if (!c || c.source !== "whatsapp") return;
+    if (e.target.id === "assignee") updateChat(c, { assignee: e.target.value });
+    else if (e.target.id === "addLabel" && e.target.value) updateChat(c, { addLabel: e.target.value });
+  });
   $("thread").addEventListener("keydown", (e) => {
     const c = byId(selected);
     if (!c) return;
     if (c.source === "whatsapp") {
-      if (!sendingConfigured) return;
+      if (e.target.id === "newLabel" && e.key === "Enter") {
+        e.preventDefault();
+        const value = e.target.value.trim();
+        if (value) updateChat(c, { addLabel: value });
+      }
+      if (c.mode !== "human" || !sendingConfigured) return;
       if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendWhatsAppReply(c); }
       if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendWhatsAppPay(c); }
       return;
@@ -246,8 +362,21 @@
     if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendPay(c); }
   });
   $("filters").addEventListener("click", (e) => {
-    if (!e.target.dataset.f) return; filter = e.target.dataset.f;
-    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b === e.target)); renderList();
+    if (!e.target.dataset.f) return;
+    filter = e.target.dataset.f;
+    labelFilter = "";
+    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b === e.target));
+    render();
+  });
+  $("labelFilters").addEventListener("click", (e) => {
+    const name = e.target && e.target.dataset ? e.target.dataset.label : "";
+    if (!name) return;
+    labelFilter = labelFilter === name ? "" : name;
+    if (labelFilter) {
+      filter = "all";
+      document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b.dataset.f === "all"));
+    }
+    render();
   });
   $("resetBtn").addEventListener("click", () => {
     chats = structuredClone(window.SAMPLE_CHATS);
@@ -260,6 +389,12 @@
   });
   window.addEventListener("hashchange", () => { selected = parseSelected(); render(); });
 
+  function threadBusy() {
+    const el = document.activeElement;
+    if (!el || !el.closest || !el.closest("#thread")) return false;
+    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+  }
+
   async function refreshReceived(force) {
     try {
       const r = await fetch("/api/messages", { cache: "no-store", credentials: "same-origin" });
@@ -271,10 +406,20 @@
       const configured = data.sendingConfigured === true;
       const changed = text !== lastPayload || configured !== sendingConfigured;
       sendingConfigured = configured;
-      if (!changed && force !== true) return;
+      if (data.me && typeof data.me.name === "string") me = { id: data.me.id, name: data.me.name, role: data.me.role };
+      if (Array.isArray(data.staff)) {
+        staffList = data.staff.filter((member) => member && typeof member.id === "string" && typeof member.name === "string");
+      }
+      if (Array.isArray(data.labels)) {
+        labelCatalog = data.labels.filter((name) => typeof name === "string" && name);
+      }
+      if (!changed && force !== true) {
+        renderWho();
+        return;
+      }
       lastPayload = text;
       received = data.chats.filter((c) => c && c.source === "whatsapp" && typeof c.id === "string" && Array.isArray(c.messages) && c.messages.length);
-      const typing = force !== true && document.activeElement && (document.activeElement.id === "reply" || document.activeElement.id === "payUrl");
+      const typing = force !== true && threadBusy();
       if (typing) renderList();
       else render();
       if (focusAfter) {
