@@ -427,8 +427,12 @@ function priceQuoteText(order) {
 function paymentSoonText(order, now) {
   const lines = [];
   if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime) && !afterClose(now)) lines.push(asapLine(now));
-  else if (afterClose(now)) lines.push("Delivery starts from " + comingDelivery(now) + ".");
-  else if (order.deliveryTime) lines.push("It'll be delivered today at " + order.deliveryTime + ".");
+  else if (afterClose(now)) {
+    const when = comingDelivery(now);
+    if (order.deliveryTime && !/as soon as possible/i.test(order.deliveryTime)) {
+      lines.push("Delivery starts from " + when + ", at " + order.deliveryTime + " tomorrow.");
+    } else lines.push("Delivery starts from " + when + ".");
+  } else if (order.deliveryTime) lines.push("It'll be delivered today at " + order.deliveryTime + ".");
   else lines.push("It'll be delivered today.");
   lines.push(PAYMENT_SOON);
   return lines.join("\n");
@@ -518,14 +522,31 @@ function looksLikeOrderConfirm(text) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   if (!value || value.length > 80) return false;
   if (isYes(value)) return true;
-  return /^(?:ok(?:ay)?[,!]?\s+)?(?:i(?:'ll| will) take (?:it|that|this|the \w+)|i want (?:it|that|this|the \w+)|i(?:'d| would) like (?:it|that|this|the \w+)|can i get (?:it|that|the \w+)|yes(?: please)?)[.!\s]*$/i.test(value);
+  return /^(?:ok(?:ay)?[,!]?\s+)?(?:i(?:'ll| will) (?:take|have) (?:it|that|this|the \w+)|i want (?:it|that|this|the \w+)|i(?:'d| would) like (?:it|that|this|the \w+)|can i get (?:it|that|the \w+)|let'?s go with (?:it|that|this|the \w+)|yes(?: please)?)[.!\s]*$/i.test(value);
+}
+
+function isBareProductPick(text, catalog) {
+  if (isPriceQuestion(text)) return false;
+  const named = findNamedProducts(text, catalog);
+  if (named.length !== 1) return false;
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (/\b(?:i(?:'ll| will) have|i(?:'d| would) like|let'?s go with|that one|this one)\b/i.test(value)) return true;
+  const rest = value
+    .replace(new RegExp("\\b" + escapeRegExp(named[0].name) + "\\b", "ig"), " ")
+    .replace(/\b(?:please|thanks|thank you|ok|okay|yes|yeah|the|a)\b/gi, " ")
+    .replace(/[^a-z0-9\s]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return rest === "";
 }
 
 function wantsGeneralOrder(text) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   if (!value || value.length > 180) return false;
-  const stripped = value.replace(/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day))[,!.\s]+/i, "");
-  return /^(?:i want to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|i(?:'d| would) like to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|can i order(?:\s+(?:some\s+)?flowers?)?|i want to send(?:\s+(?:some\s+)?flowers?)?|i(?:'d| would) like to send(?:\s+(?:some\s+)?flowers?)?|order please|please order)[.!\s]*$/i.test(stripped);
+  const stripped = value
+    .replace(/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day))[,!.\s]+/i, "")
+    .replace(/\s+for\s+(?:tomorrow|today|tonight)\b/ig, "");
+  return /^(?:i want to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|i(?:'d| would) like to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|can i order(?:\s+(?:some\s+)?flowers?)?|i want to send(?:\s+(?:some\s+)?flowers?)?|i(?:'d| would) like to send(?:\s+(?:some\s+)?flowers?)?|order please|please order)[.!?\s]*$/i.test(stripped);
 }
 
 function refersToSpecificArrangement(text, catalog) {
@@ -541,7 +562,7 @@ function wantsToBrowse(text) {
 }
 
 function wantsThis(text) {
-  return /\b(?:this is what i want|i want this|i'?ll take this|i will take this|yep this|yes this|this one|i'?d like this|i would like this)\b/i.test(String(text || ""));
+  return /\b(?:this is what i want|i want this|i'?ll take this|i will take this|i'?ll have this|yep this|yes this|this one|that one|i'?d like this|i would like this)\b/i.test(String(text || ""));
 }
 
 function isAsap(text) {
@@ -704,10 +725,6 @@ function resolveTurn(input) {
       order.stage = "gift-text";
       return sendDecision(order, withTone("Kindly type the gift card message.", tone));
     }
-    if (looksLikeOrderConfirm(text) || isPriceQuestion(text)) {
-      order.stage = "gift-ask";
-      return sendDecision(order, withTone(giftAskText(order), tone));
-    }
     const card = giftCardFromMessage(text, order);
     if (card) {
       order.giftCard = card;
@@ -716,7 +733,10 @@ function resolveTurn(input) {
       return logisticsReply(order, tone, remembered.asap);
     }
     if (order.stage === "gift-ask") {
-      return sendDecision(order, withTone(giftAskText(order), tone));
+      order.giftCard = "";
+      order.stage = "details";
+      const remembered = rememberLogistics(order, text);
+      return logisticsReply(order, tone, remembered.asap);
     }
   }
 
@@ -749,15 +769,24 @@ function resolveTurn(input) {
     }
   }
 
-  if (order.stage === "quoted" && order.productName && looksLikeOrderConfirm(text) && !isPriceQuestion(text)) {
-    return startGift(order, tone);
+  if (order.stage === "quoted" && order.productName && !isPriceQuestion(text)) {
+    const picked = looksLikeOrderConfirm(text) || wantsThis(text) || isBareProductPick(text, catalog);
+    const answered = giftCardDeclined(text) || extractRecipient(text) || extractDeliveryTime(text) || isAsap(text) || giftCardFromMessage(text, order);
+    if (picked && !answered) return startGift(order, tone);
+    if (picked || answered) {
+      absorbDetails(order, text, true);
+      if (isAsap(text)) order.deliveryTime = "as soon as possible";
+      if (order.giftCard === null) return startGift(order, tone);
+      order.stage = "details";
+      return logisticsReply(order, tone, isAsap(text));
+    }
   }
 
   const named = findNamedProducts(text, catalog);
   if (named.length > 1) return sendDecision(order, withTone(whichText(named), tone));
   if (named.length === 1) {
     applyProduct(order, named[0]);
-    if (input.hasImage || wantsThis(text) || looksLikeOrderConfirm(text)) return startGift(order, tone);
+    if (input.hasImage || wantsThis(text) || looksLikeOrderConfirm(text) || isBareProductPick(text, catalog)) return startGift(order, tone);
     order.stage = "quoted";
     order.giftCard = null;
     return sendDecision(order, withTone(priceQuoteText(order), tone));
@@ -1053,7 +1082,7 @@ function conveysStep(template, body) {
     greet: /help|order|flowers/i
   };
   const extra = [];
-  if (/10 AM/i.test(template)) extra.push(/10\s*AM/i);
+  if (/10 AM/i.test(template) && (step === "closed" || step === "payment" || step === "logistics")) extra.push(/10\s*AM/i);
   if (/graftonflowersqatar\.com/i.test(template) && step === "ask-order") extra.push(/graftonflowersqatar\.com/i);
   const main = checks[step];
   if (main && !main.test(body)) return false;

@@ -330,9 +330,10 @@ test("a price question quotes the arrangement and a later yes asks about the gif
   assert.doesNotMatch(take.text, /recipient's mobile/);
 
   const still = turn({ text: "ok I will take it", order: take.order, firstReply: false, now });
-  assert.equal(still.order.stage, "gift-ask");
-  assert.equal(still.order.giftCard, null);
-  assert.match(still.text, /gift card/i);
+  assert.equal(still.order.stage, "details");
+  assert.equal(still.order.giftCard, "");
+  assert.match(still.text, /mobile/);
+  assert.doesNotMatch(still.text, /gift card message sent across/);
 
   const declined = turn({ text: "no card needed", order: take.order, firstReply: false, now });
   assert.equal(declined.order.giftCard, "");
@@ -356,6 +357,64 @@ test("a price question quotes the arrangement and a later yes asks about the gif
   assert.doesNotMatch(timed.text, /during business hours/);
   const timedParts = timed.text.split(/\n+/);
   assert.match(timedParts[timedParts.length - 1], /15 minutes/);
+});
+
+test("a closed-hours pick goes to the gift card once, then payment for 11 am tomorrow", () => {
+  const now = new Date("2026-12-16T18:30:00.000Z");
+  const catalog = CATALOG.concat([{
+    name: "Savannah",
+    url: "https://graftonflowersqatar.com/en/product/savannah",
+    image: "https://graftonflowersqatar.com/api/media/savannah/640.webp",
+    priceQar: 240
+  }]);
+  const hello = turn({ text: "Hi, can I order flowers for tomorrow?", now, firstReply: true, catalog });
+  assert.equal(hello.needsModel, false);
+  assert.equal(hello.order.stage, "ask-item");
+  assert.match(hello.text, /closed at the moment/);
+  assert.match(hello.text, /10 AM tomorrow/);
+  assert.doesNotMatch(hello.text, /gift card/);
+
+  const picked = turn({ text: "Savannah please", order: hello.order, now, firstReply: false, catalog });
+  assert.equal(picked.order.stage, "gift-ask");
+  assert.equal(picked.order.productName, "Savannah");
+  assert.equal(picked.order.priceQar, 240);
+  assert.match(picked.text, /gift card/i);
+  assert.doesNotMatch(picked.text, /Would you like to order it\?/);
+  for (const phrase of ["Savannah", "I'll have Savannah", "I'd like Savannah", "let's go with Savannah"]) {
+    const choice = turn({ text: phrase, order: hello.order, now, firstReply: false, catalog });
+    assert.equal(choice.order.stage, "gift-ask", phrase);
+    assert.doesNotMatch(choice.text, /Would you like to order it\?/, phrase);
+  }
+
+  const card = turn({ text: "no card", order: picked.order, now, firstReply: false, catalog });
+  assert.equal(card.order.giftCard, "");
+  assert.equal(card.order.stage, "details");
+  assert.match(card.text, /recipient's mobile number/);
+  assert.match(card.text, /10 AM tomorrow/);
+  assert.doesNotMatch(card.text, /gift card message sent across/);
+  const movedOn = bot.validateWording([
+    "Of course, no card. Savannah is available for QAR 240.",
+    "Could you share the recipient's mobile number and your preferred delivery time? Delivery starts from 10 AM tomorrow."
+  ], { template: card.text, catalog, now });
+  assert.equal(movedOn.ok, true, movedOn.reason);
+  const wrongStep = bot.validateWording([
+    "Of course, no card. Savannah is available for QAR 240.",
+    "Could you share the recipient's mobile number and your preferred delivery time tomorrow?"
+  ], { template: picked.text, catalog, now });
+  assert.equal(wrongStep.ok, false);
+  assert.equal(wrongStep.reason, "validation_step");
+
+  const paid = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
+  assert.equal(paid.mode, "human");
+  assert.equal(paid.waitingPayment, true);
+  assert.match(paid.text, /from 10 AM tomorrow/);
+  assert.match(paid.text, /11 am tomorrow/);
+  assert.match(paid.text, /15 minutes/);
+  assert.doesNotMatch(paid.text, /gift card/i);
+  const paidParts = paid.text.split(/\n+/);
+  assert.match(paidParts[paidParts.length - 1], /15 minutes/);
+  const again = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
+  assert.doesNotMatch(again.text, /gift card message sent across/);
 });
 
 test("the payment message stays after the 90 minute line", () => {
