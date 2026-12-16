@@ -46,7 +46,9 @@ async function withServer(opts, fn) {
     dataDir: dir,
     tokenFile: path.join(dir, "missing-token"),
     verifyToken: "",
-    inboxPassword: ""
+    inboxPassword: "",
+    accessToken: "",
+    allowGraphNetwork: false
   }, opts));
   const port = await listen(server);
   try {
@@ -161,6 +163,7 @@ test("missing verify token returns 403 and does not crash", () => {
   const env = Object.assign({}, process.env);
   delete env.WEBHOOK_VERIFY_TOKEN;
   delete env.INBOX_PASSWORD;
+  delete env.WHATSAPP_ACCESS_TOKEN;
   const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
@@ -390,6 +393,7 @@ test("INBOX_PASSWORD from the environment unlocks only the inbox", () => {
   `);
   const env = Object.assign({}, process.env);
   delete env.WEBHOOK_VERIFY_TOKEN;
+  delete env.WHATSAPP_ACCESS_TOKEN;
   env.INBOX_PASSWORD = "test-only-inbox-password";
   const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
   fs.rmSync(dir, { recursive: true, force: true });
@@ -402,4 +406,532 @@ test("INBOX_PASSWORD from the environment unlocks only the inbox", () => {
   assert.equal(out.privacy, 200);
   assert.equal(out.icon, 200);
   assert.equal(out.webhook, 403);
+});
+
+const INBOX_PASSWORD = "test-only-inbox-password";
+const GRAPH_URL = "https://graph.facebook.com/v27.0/1441636122374099/messages";
+
+function waPayload(phone, id, text) {
+  return JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{
+        field: "messages",
+        value: {
+          contacts: [{ profile: { name: "Noura" }, wa_id: phone }],
+          messages: [{ from: phone, id, timestamp: "1710000000", type: "text", text: { body: text } }]
+        }
+      }]
+    }]
+  });
+}
+
+function acceptedGraph(id) {
+  return {
+    status: 200,
+    body: {
+      messaging_product: "whatsapp",
+      contacts: [{ input: "+97455551212", wa_id: "97455551212" }],
+      messages: [{ id }]
+    }
+  };
+}
+
+async function seedInbound(port, phone, id, text) {
+  const posted = await req(port, "POST", "/webhook", waPayload(phone, id, text));
+  assert.equal(posted.status, 200);
+  assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
+}
+
+test("real WhatsApp chats can send a reply through the Cloud API url", async () => {
+  const seen = [];
+  await withServer({
+    verifyToken: "expected-token",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "Bearer unit-test-token",
+    whatsappRequest: (info) => {
+      seen.push(info);
+      return acceptedGraph("wamid.TEST");
+    }
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Do you have red roses?");
+    await seedInbound(port, "97455551313", "wamid.OTHER", "A different chat");
+    const eventsBefore = fs.readFileSync(path.join(dir, "events.jsonl"));
+    const auth = basic("staff", INBOX_PASSWORD);
+
+    const hidden = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "OUTBOUND-REPLY-MARKER"
+    }));
+    assert.equal(hidden.status, 401);
+    assert.equal(hidden.body.toString("utf8"), "Authentication required");
+    assert.equal(seen.length, 0);
+
+    const wrong = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "OUTBOUND-REPLY-MARKER"
+    }), basic("staff", "wrong-password"));
+    assert.equal(wrong.status, 401);
+    assert.equal(seen.length, 0);
+
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "Hello\u0000 — the roses are ready."
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.deepEqual(JSON.parse(sent.body.toString("utf8")), { ok: true });
+    assert.equal(sent.body.toString("utf8").includes("unit-test-token"), false);
+    assert.equal(sent.body.toString("utf8").includes("wamid.TEST"), false);
+
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, GRAPH_URL);
+    assert.equal(seen[0].token, "unit-test-token");
+    assert.equal(seen[0].payload.messaging_product, "whatsapp");
+    assert.equal(seen[0].payload.recipient_type, "individual");
+    assert.equal(seen[0].payload.to, "+97455551212");
+    assert.equal(seen[0].payload.type, "text");
+    assert.deepEqual(seen[0].payload.text, { preview_url: false, body: "Hello — the roses are ready." });
+    assert.equal(JSON.stringify(seen[0]).includes("66635344"), false);
+
+    assert.deepEqual(fs.readFileSync(path.join(dir, "events.jsonl")), eventsBefore);
+    const replies = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(replies, /Hello — the roses are ready\./);
+    assert.equal(replies.includes("unit-test-token"), false);
+    assert.equal(replies.includes("wamid.TEST"), false);
+    assert.equal(replies.includes("1441636122374099"), false);
+
+    const again = await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{ from: "97455551212", id: "wamid.NEXT", timestamp: "1900000000", type: "text", text: { body: "Thank you" } }]
+    }));
+    assert.equal(again.status, 200);
+    assert.equal(again.body.toString("utf8"), "EVENT_RECEIVED");
+
+    const listed = await req(port, "GET", "/api/messages", null, auth);
+    assert.equal(listed.status, 200);
+    const data = JSON.parse(listed.body.toString("utf8"));
+    assert.equal(data.sendingConfigured, true);
+    const chat = data.chats.find((item) => item.id === "wa:97455551212");
+    const other = data.chats.find((item) => item.id === "wa:97455551313");
+    assert.deepEqual(chat.messages.map((m) => m.text), [
+      "Do you have red roses?",
+      "Hello — the roses are ready.",
+      "Thank you"
+    ]);
+    assert.deepEqual(chat.messages.map((m) => m.from), ["customer", "agent", "customer"]);
+    assert.equal(chat.messages[1].link, undefined);
+    assert.equal(other.messages.length, 1);
+    assert.equal(other.messages[0].from, "customer");
+    const raw = listed.body.toString("utf8");
+    assert.equal(raw.includes("unit-test-token"), false);
+    assert.equal(raw.includes("wamid."), false);
+    assert.equal(raw.includes("1441636122374099"), false);
+
+    const leaked = await req(port, "GET", "/webhook-data/replies.jsonl");
+    assert.equal(leaked.status, 404);
+    const method = await req(port, "GET", "/api/reply", null, auth);
+    assert.equal(method.status, 405);
+    const open = await req(port, "GET", "/api/reply");
+    assert.equal(open.status, 401);
+    const challenge = await req(port, "GET", "/webhook?hub.mode=subscribe&hub.verify_token=expected-token&hub.challenge=884422");
+    assert.equal(challenge.status, 200);
+    assert.equal(challenge.body.toString("utf8"), "884422");
+  });
+});
+
+test("a manual payment link is sent as a WhatsApp text message", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    whatsappRequest: (info) => {
+      seen.push(info);
+      return acceptedGraph("wamid.PAY");
+    }
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
+    const auth = basic("inbox", INBOX_PASSWORD);
+    const link = "https://pay.example.com/order/sample-1";
+    const bad = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "javascript:alert(1)",
+      link: true
+    }), auth);
+    assert.equal(bad.status, 400);
+    assert.deepEqual(JSON.parse(bad.body.toString("utf8")), { error: "invalid_link" });
+    assert.equal(seen.length, 0);
+
+    const spaced = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: link + " extra",
+      link: true
+    }), auth);
+    assert.equal(spaced.status, 400);
+    assert.equal(seen.length, 0);
+
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: link,
+      link: true
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, GRAPH_URL);
+    assert.deepEqual(seen[0].payload.text, { preview_url: true, body: link });
+    assert.equal(seen[0].payload.type, "text");
+    assert.equal(seen[0].payload.to, "+97455551212");
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const messages = listed.chats[0].messages;
+    assert.equal(messages[1].from, "agent");
+    assert.equal(messages[1].text, link);
+    assert.equal(messages[1].link, true);
+    assert.equal(messages[0].link, undefined);
+    const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.equal(stored.includes("unit-test-token"), false);
+    assert.match(stored, /"link":true/);
+  });
+});
+
+test("send failures stay off the webhook log and do not call Graph when sending is not configured", async () => {
+  let calls = 0;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "   ",
+    whatsappRequest: () => {
+      calls += 1;
+      return acceptedGraph("wamid.NO");
+    }
+  }, async (port) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Hello");
+    const auth = basic("inbox", INBOX_PASSWORD);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "This must not be sent"
+    }), auth);
+    assert.equal(sent.status, 503);
+    assert.deepEqual(JSON.parse(sent.body.toString("utf8")), { error: "sending_not_configured" });
+    assert.equal(calls, 0);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(listed.sendingConfigured, false);
+    assert.deepEqual(listed.chats[0].messages.map((m) => m.text), ["Hello"]);
+    const webhook = await req(port, "POST", "/webhook", waPayload("97455551212", "wamid.NEXT", "Still arriving"));
+    assert.equal(webhook.status, 200);
+    assert.equal(webhook.body.toString("utf8"), "EVENT_RECEIVED");
+    const privacy = await req(port, "GET", "/privacy");
+    assert.equal(privacy.status, 200);
+  });
+
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    whatsappRequest: (info) => {
+      seen.push(info);
+      if (info.payload.text.body === "upstream") {
+        return { status: 400, body: { error: { message: "unit-test-token window", code: 131047 } } };
+      }
+      if (info.payload.text.body === "explode") throw new Error("unit-test-token down");
+      return { status: 200, body: { ok: true } };
+    }
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Hello");
+    const auth = basic("inbox", INBOX_PASSWORD);
+    const eventsBefore = fs.readFileSync(path.join(dir, "events.jsonl"));
+    const cases = [
+      [{ id: "wa:97455559999", text: "Nope" }, 404],
+      [{ id: "97455551212", text: "Nope" }, 400],
+      [{ text: "Nope" }, 400],
+      [{ id: "wa:97455551212", text: "   " }, 400],
+      [{ id: "wa:97455551212", text: "x".repeat(4097) }, 400],
+      [{ id: "wa:97455551212", text: "upstream" }, 502],
+      [{ id: "wa:97455551212", text: "explode" }, 502],
+      [{ id: "wa:97455551212", text: "unaccepted" }, 502]
+    ];
+    for (const [body, status] of cases) {
+      const res = await req(port, "POST", "/api/reply", JSON.stringify(body), auth);
+      assert.equal(res.status, status, JSON.stringify(body));
+      assert.equal(res.body.toString("utf8").includes("unit-test-token"), false);
+    }
+    assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
+    assert.deepEqual(fs.readFileSync(path.join(dir, "events.jsonl")), eventsBefore);
+    assert.deepEqual(seen.map((info) => info.payload.text.body), ["upstream", "explode", "unaccepted"]);
+    const big = await req(port, "POST", "/api/reply", "x".repeat(64 * 1024 + 20), auth);
+    assert.equal(big.status, 413);
+    const page = await req(port, "GET", "/privacy");
+    assert.equal(page.status, 200);
+    const badJson = await req(port, "POST", "/api/reply", "{", auth);
+    assert.equal(badJson.status, 400);
+    assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
+  });
+});
+
+test("the inbox page shows a WhatsApp reply composer and the unconfigured message", async () => {
+  await withServer({}, async (port) => {
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    assert.match(js, /Sending is not configured\./);
+    assert.match(js, /\/api\/reply/);
+    assert.match(js, /Send manual payment link/);
+    assert.match(js, /Send payment link/);
+    assert.match(js, /source === "whatsapp"/);
+    assert.doesNotMatch(js, /does not send a reply/);
+    assert.doesNotMatch(js, /6663 5344|66635344/);
+    const page = await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD));
+    assert.equal(page.status, 401);
+  });
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const page = await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD));
+    assert.equal(page.status, 200);
+    assert.match(page.body.toString("utf8"), /requires the inbox password/);
+    assert.match(page.body.toString("utf8"), /A reply in a WhatsApp chat is sent from that number/);
+    assert.match(page.body.toString("utf8"), /\+974 3348 9933/);
+  });
+});
+
+test("the HTTP client posts a text message to a local stand-in for the Cloud API", async () => {
+  const calls = [];
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      calls.push({
+        method: req.method,
+        url: req.url,
+        authorization: req.headers.authorization,
+        body: Buffer.concat(chunks).toString("utf8")
+      });
+      const json = Buffer.from(JSON.stringify({
+        messaging_product: "whatsapp",
+        messages: [{ id: "wamid.LOCAL" }]
+      }));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": json.length });
+      res.end(json);
+    });
+  });
+  const mockPort = await listen(mock);
+  try {
+    const graphMessagesUrl = "http://127.0.0.1:" + mockPort + "/v27.0/1441636122374099/messages";
+    assert.match(graphMessagesUrl, /^http:\/\/127\.0\.0\.1:\d+\//);
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphMessagesUrl
+    }, async (port, dir) => {
+      await seedInbound(port, "97455551212", "wamid.IN", "Need a bouquet");
+      const eventsBefore = fs.readFileSync(path.join(dir, "events.jsonl"));
+      const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+        id: "wa:97455551212",
+        text: "Your bouquet is ready."
+      }), basic("inbox", INBOX_PASSWORD));
+      assert.equal(sent.status, 200);
+      assert.deepEqual(JSON.parse(sent.body.toString("utf8")), { ok: true });
+      assert.deepEqual(fs.readFileSync(path.join(dir, "events.jsonl")), eventsBefore);
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, basic("inbox", INBOX_PASSWORD))).body.toString("utf8"));
+      assert.equal(listed.chats[0].messages[1].from, "agent");
+      assert.equal(listed.chats[0].messages[1].text, "Your bouquet is ready.");
+    });
+  } finally {
+    await close(mock);
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].url, "/v27.0/1441636122374099/messages");
+  assert.equal(calls[0].authorization, "Bearer unit-test-token");
+  assert.deepEqual(JSON.parse(calls[0].body), {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: "+97455551212",
+    type: "text",
+    text: { preview_url: false, body: "Your bouquet is ready." }
+  });
+  assert.equal(calls[0].body.includes("unit-test-token"), false);
+});
+
+test("WHATSAPP_ACCESS_TOKEN from the environment is sent only to the local stand-in", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-send-"));
+  const script = path.join(dir, "run.js");
+  fs.writeFileSync(script, `
+    const http = require("http");
+    const fs = require("fs");
+    const path = require("path");
+    const { createServer } = require(${JSON.stringify(path.join(__dirname, "../server"))});
+    const dataDir = ${JSON.stringify(path.join(dir, "data"))};
+    const calls = [];
+    const mock = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        calls.push({
+          method: req.method,
+          url: req.url,
+          authorization: req.headers.authorization || "",
+          body: Buffer.concat(chunks).toString("utf8")
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ messaging_product: "whatsapp", messages: [{ id: "wamid.ENV" }] }));
+      });
+    });
+    mock.listen(0, "127.0.0.1", () => {
+      const graphUrl = "http://127.0.0.1:" + mock.address().port + "/v27.0/1441636122374099/messages";
+      if (!graphUrl.startsWith("http://127.0.0.1:")) throw new Error("refusing non-local graph url");
+      const server = createServer({
+        dataDir,
+        tokenFile: ${JSON.stringify(path.join(dir, "no-token"))},
+        verifyToken: "expected-token",
+        allowGraphNetwork: true,
+        graphMessagesUrl: graphUrl
+      });
+      server.listen(0, "127.0.0.1", async () => {
+        const base = "http://127.0.0.1:" + server.address().port;
+        const auth = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+        const inbound = await fetch(base + "/webhook", {
+          method: "POST",
+          body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env", timestamp: "1710000000", type: "text", text: { body: "Need roses" } }] })
+        });
+        const eventsBefore = fs.readFileSync(path.join(dataDir, "events.jsonl"), "utf8");
+        const sent = await fetch(base + "/api/reply", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, auth),
+          body: JSON.stringify({ id: "wa:97455551212", text: "Env token reply" })
+        });
+        const sentBody = await sent.text();
+        const listed = await fetch(base + "/api/messages", { headers: auth });
+        const listedBody = await listed.text();
+        const eventsAfter = fs.readFileSync(path.join(dataDir, "events.jsonl"), "utf8");
+        const replies = fs.readFileSync(path.join(dataDir, "replies.jsonl"), "utf8");
+        const webhook = await fetch(base + "/webhook", {
+          method: "POST",
+          body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env-2", timestamp: "1710000002", type: "text", text: { body: "Still there" } }] })
+        });
+        const call = calls[0] || {};
+        console.log(JSON.stringify({
+          inbound: inbound.status,
+          sent: sent.status,
+          sentBody,
+          hasReply: listedBody.includes("Env token reply"),
+          sending: JSON.parse(listedBody).sendingConfigured,
+          from: JSON.parse(listedBody).chats[0].messages.map((m) => m.from),
+          eventsSame: eventsBefore === eventsAfter,
+          repliesHasText: replies.includes("Env token reply"),
+          repliesHasToken: replies.includes("env-test-token-not-real"),
+          listedHasToken: listedBody.includes("env-test-token-not-real"),
+          calls: calls.length,
+          callMethod: call.method || "",
+          callUrl: call.url || "",
+          callAuth: call.authorization || "",
+          callBody: call.body ? JSON.parse(call.body) : null,
+          webhook: webhook.status,
+          webhookBody: await webhook.text()
+        }));
+        server.close();
+        mock.close();
+      });
+    });
+  `);
+  const env = Object.assign({}, process.env);
+  delete env.WEBHOOK_VERIFY_TOKEN;
+  env.INBOX_PASSWORD = "test-only-inbox-password";
+  env.WHATSAPP_ACCESS_TOKEN = "env-test-token-not-real";
+  const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.inbound, 200);
+  assert.equal(out.sent, 200);
+  assert.equal(out.sentBody, '{"ok":true}');
+  assert.equal(out.hasReply, true);
+  assert.equal(out.sending, true);
+  assert.deepEqual(out.from, ["customer", "agent"]);
+  assert.equal(out.eventsSame, true);
+  assert.equal(out.repliesHasText, true);
+  assert.equal(out.repliesHasToken, false);
+  assert.equal(out.listedHasToken, false);
+  assert.equal(out.calls, 1);
+  assert.equal(out.callMethod, "POST");
+  assert.equal(out.callUrl, "/v27.0/1441636122374099/messages");
+  assert.equal(out.callAuth, "Bearer env-test-token-not-real");
+  assert.deepEqual(out.callBody, {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: "+97455551212",
+    type: "text",
+    text: { preview_url: false, body: "Env token reply" }
+  });
+  assert.equal(out.webhook, 200);
+  assert.equal(out.webhookBody, "EVENT_RECEIVED");
+});
+
+test("an unset WHATSAPP_ACCESS_TOKEN does not send and webhooks still arrive", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-nosend-"));
+  const script = path.join(dir, "run.js");
+  fs.writeFileSync(script, `
+    const fs = require("fs");
+    const path = require("path");
+    const { createServer } = require(${JSON.stringify(path.join(__dirname, "../server"))});
+    const dataDir = ${JSON.stringify(path.join(dir, "data"))};
+    let calls = 0;
+    const server = createServer({
+      dataDir,
+      tokenFile: ${JSON.stringify(path.join(dir, "no-token"))},
+      verifyToken: "expected-token",
+      allowGraphNetwork: false,
+      whatsappRequest: () => {
+        calls += 1;
+        return { status: 200, body: { messages: [{ id: "wamid.NO" }] } };
+      }
+    });
+    server.listen(0, "127.0.0.1", async () => {
+      const base = "http://127.0.0.1:" + server.address().port;
+      const auth = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+      const inbound = await fetch(base + "/webhook", {
+        method: "POST",
+        body: JSON.stringify({ messages: [{ from: "97455551212", id: "m1", timestamp: "1710000000", type: "text", text: { body: "Hello" } }] })
+      });
+      const sent = await fetch(base + "/api/reply", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, auth),
+        body: JSON.stringify({ id: "wa:97455551212", text: "Should not send" })
+      });
+      const sentBody = await sent.text();
+      const listed = await fetch(base + "/api/messages", { headers: auth });
+      const listedBody = await listed.text();
+      const privacy = await fetch(base + "/privacy");
+      const later = await fetch(base + "/webhook", {
+        method: "POST",
+        body: JSON.stringify({ messages: [{ from: "97455551212", id: "m2", timestamp: "1710000003", type: "text", text: { body: "Another one" } }] })
+      });
+      console.log(JSON.stringify({
+        inbound: inbound.status,
+        sent: sent.status,
+        sentBody,
+        sending: JSON.parse(listedBody).sendingConfigured,
+        texts: JSON.parse(listedBody).chats[0].messages.map((m) => m.text),
+        calls,
+        privacy: privacy.status,
+        later: later.status,
+        laterBody: await later.text(),
+        replies: fs.existsSync(path.join(dataDir, "replies.jsonl"))
+      }));
+      server.close();
+    });
+  `);
+  const env = Object.assign({}, process.env);
+  delete env.WEBHOOK_VERIFY_TOKEN;
+  delete env.INBOX_PASSWORD;
+  delete env.WHATSAPP_ACCESS_TOKEN;
+  env.INBOX_PASSWORD = "test-only-inbox-password";
+  const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.inbound, 200);
+  assert.equal(out.sent, 503);
+  assert.equal(out.sentBody, '{"error":"sending_not_configured"}');
+  assert.equal(out.sending, false);
+  assert.deepEqual(out.texts, ["Hello"]);
+  assert.equal(out.calls, 0);
+  assert.equal(out.privacy, 200);
+  assert.equal(out.later, 200);
+  assert.equal(out.laterBody, "EVENT_RECEIVED");
+  assert.equal(out.replies, false);
 });
