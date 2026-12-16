@@ -1,10 +1,16 @@
 // Grafton Flowers inbox + WhatsApp webhook receiver. No dependencies.
 // Usage: node server.js [port]
-// The inbox page and GET /api/messages use HTTP Basic auth. The password is
-// INBOX_PASSWORD; the username can be anything. If that variable is unset, both
-// stay closed and stored messages are not returned. Do not commit the password.
+// The inbox page, GET /api/messages, and POST /api/reply use HTTP Basic auth.
+// The password is INBOX_PASSWORD; the username can be anything. If that variable
+// is unset, those stay closed and stored messages are not returned.
+// POST /api/reply sends a text reply through the WhatsApp Cloud API from phone
+// number id 1441636122374099 (+974 3348 9933). The access token is
+// WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the inbox
+// says sending is not configured. Replies are stored separately from webhook
+// events. Do not commit the password, the access token, or the verify token.
 // /privacy, /data-deletion, /icon.png, and /webhook do not use this password.
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -15,6 +21,10 @@ const defaultTokenFile = path.join(__dirname, ".webhook-verify-token");
 const MAX_BODY = 1024 * 1024;
 const MAX_READ = 2 * 1024 * 1024;
 const MAX_MESSAGES = 300;
+const MAX_REPLY_BODY = 64 * 1024;
+const MAX_OUTBOUND = 4096;
+const WHATSAPP_PHONE_NUMBER_ID = "1441636122374099";
+const WHATSAPP_GRAPH_VERSION = "v27.0";
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -32,6 +42,7 @@ function createServer(options = {}) {
   const tokenFile = options.tokenFile || defaultTokenFile;
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(__dirname, "webhook-data");
   const eventsFile = path.join(dataDir, "events.jsonl");
+  const repliesFile = path.join(dataDir, "replies.jsonl");
   fs.mkdirSync(dataDir, { recursive: true });
 
   function configuredInboxPassword() {
@@ -56,10 +67,28 @@ function createServer(options = {}) {
     }
   }
 
-  function loadEventLines() {
+  function configuredAccessToken() {
+    let raw = "";
+    if (Object.prototype.hasOwnProperty.call(options, "accessToken")) {
+      raw = String(options.accessToken || "");
+    } else {
+      const fromEnv = process.env.WHATSAPP_ACCESS_TOKEN;
+      raw = typeof fromEnv === "string" ? fromEnv : "";
+    }
+    return raw.trim().replace(/^Bearer\s+/i, "").trim();
+  }
+
+  function messagesUrl() {
+    if (typeof options.graphMessagesUrl === "string" && options.graphMessagesUrl.trim()) {
+      return options.graphMessagesUrl.trim();
+    }
+    return "https://graph.facebook.com/" + WHATSAPP_GRAPH_VERSION + "/" + WHATSAPP_PHONE_NUMBER_ID + "/messages";
+  }
+
+  function loadTailLines(file) {
     let stat;
     try {
-      stat = fs.statSync(eventsFile);
+      stat = fs.statSync(file);
     } catch (err) {
       return [];
     }
@@ -67,7 +96,7 @@ function createServer(options = {}) {
     const length = Math.min(stat.size, MAX_READ);
     const start = stat.size - length;
     const buf = Buffer.alloc(length);
-    const fd = fs.openSync(eventsFile, "r");
+    const fd = fs.openSync(file, "r");
     try {
       fs.readSync(fd, buf, 0, length, start);
     } finally {
@@ -124,11 +153,15 @@ function createServer(options = {}) {
     }
 
     const page = normalizePath(pathname);
-    if (page === "/api/messages" || page === "/index.html") {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/index.html") {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
       }
+    }
+    if (page === "/api/reply") {
+      handleReply(req, res);
+      return;
     }
     if (page === "/api/messages") {
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -227,6 +260,117 @@ function createServer(options = {}) {
     res.end("Method not allowed");
   }
 
+  function handleReply(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let rejected = false;
+    req.on("data", (chunk) => {
+      if (rejected) return;
+      size += chunk.length;
+      if (size > MAX_REPLY_BODY) {
+        rejected = true;
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        res.end("Payload too large");
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (rejected || res.headersSent) return;
+      const raw = Buffer.concat(chunks).toString("utf8");
+      Promise.resolve()
+        .then(() => processReply(raw))
+        .then((result) => {
+          if (!res.headersSent) writeJson(res, result.status, result.body);
+        })
+        .catch(() => {
+          if (!res.headersSent) writeJson(res, 502, { error: "send_failed" });
+        });
+    });
+    req.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        res.end("Bad request");
+      }
+    });
+  }
+
+  async function processReply(raw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { status: 400, body: { error: "invalid_message" } };
+    }
+    const obj = asObject(parsed);
+    if (!obj) return { status: 400, body: { error: "invalid_message" } };
+    const phone = phoneFromChatId(obj.id);
+    const text = cleanOutbound(obj.text);
+    const link = obj.link === true;
+    if (!phone || !text || text.length > MAX_OUTBOUND) {
+      return { status: 400, body: { error: "invalid_message" } };
+    }
+    if (link && !validPaymentLink(text)) {
+      return { status: 400, body: { error: "invalid_link" } };
+    }
+    const token = configuredAccessToken();
+    if (!token) return { status: 503, body: { error: "sending_not_configured" } };
+    if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
+
+    const payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: "+" + phone,
+      type: "text",
+      text: {
+        preview_url: link,
+        body: text
+      }
+    };
+    const delivered = await deliverWhatsApp(token, payload);
+    if (!acceptedWhatsApp(delivered)) return { status: 502, body: { error: "send_failed" } };
+    const record = { sentAt: new Date().toISOString(), phone, text, link };
+    try {
+      fs.appendFileSync(repliesFile, JSON.stringify(record) + "\n");
+    } catch (err) {
+      return { status: 500, body: { error: "store_failed" } };
+    }
+    return { status: 200, body: { ok: true } };
+  }
+
+  function knownInboundPhone(phone) {
+    try {
+      for (const line of loadTailLines(eventsFile)) {
+        const parsed = parseLine(line);
+        if (!parsed) continue;
+        for (const value of valuesOf(parsed.body)) {
+          if (!Array.isArray(value.messages)) continue;
+          for (const msg of value.messages) {
+            const item = asObject(msg);
+            if (item && phoneDigits(item.from) === phone) return true;
+          }
+        }
+      }
+    } catch (err) {
+      return false;
+    }
+    return false;
+  }
+
+  function deliverWhatsApp(token, payload) {
+    const url = messagesUrl();
+    if (typeof options.whatsappRequest === "function") {
+      return Promise.resolve().then(() => options.whatsappRequest({ url, token, payload }));
+    }
+    return postWhatsApp(url, token, payload, options.allowGraphNetwork !== false);
+  }
+
   function inboxAuthorized(req) {
     const expected = configuredInboxPassword();
     if (!expected) return false;
@@ -235,17 +379,15 @@ function createServer(options = {}) {
 
   function sendMessages(req, res) {
     let chats = [];
+    let sendingConfigured = false;
     try {
-      chats = buildChats(loadEventLines());
+      sendingConfigured = Boolean(configuredAccessToken());
+      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile));
     } catch (err) {
-      res.writeHead(500, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store"
-      });
-      res.end(JSON.stringify({ chats: [] }));
+      writeJson(res, 500, { chats: [], sendingConfigured: false });
       return;
     }
-    const json = Buffer.from(JSON.stringify({ chats }));
+    const json = Buffer.from(JSON.stringify({ chats, sendingConfigured }));
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
@@ -273,6 +415,16 @@ function publicFile(pathname) {
   const filePath = path.resolve(publicRoot, rel);
   if (filePath !== publicRoot && !filePath.startsWith(publicRoot + path.sep)) return null;
   return filePath;
+}
+
+function writeJson(res, status, obj) {
+  const json = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": json.length
+  });
+  res.end(json);
 }
 
 function sendUnauthorized(req, res) {
@@ -312,10 +464,11 @@ function tokenMatches(provided, expected) {
   return crypto.timingSafeEqual(left, right);
 }
 
-function buildChats(lines) {
+function buildChats(lines, replyLines) {
   const names = new Map();
   const messages = [];
   const seen = new Set();
+  const inboundByPhone = new Map();
   for (const line of lines) {
     const parsed = parseLine(line);
     if (!parsed) continue;
@@ -325,7 +478,10 @@ function buildChats(lines) {
       if (!Array.isArray(value.messages)) continue;
       for (const msg of value.messages) {
         const item = messageItem(msg, parsed.receivedAt, seen);
-        if (item) messages.push(item);
+        if (!item) continue;
+        messages.push(item);
+        if (!inboundByPhone.has(item.phone)) inboundByPhone.set(item.phone, []);
+        inboundByPhone.get(item.phone).push(item);
       }
     }
   }
@@ -336,23 +492,74 @@ function buildChats(lines) {
     if (!groups.has(item.phone)) groups.set(item.phone, []);
     groups.get(item.phone).push(item);
   }
+  for (const reply of replyItems(replyLines, inboundByPhone)) {
+    if (!groups.has(reply.phone)) {
+      const history = inboundByPhone.get(reply.phone);
+      groups.set(reply.phone, [history[history.length - 1]]);
+    }
+    groups.get(reply.phone).push(reply);
+  }
   const chats = [];
   for (const [phone, msgs] of groups) {
+    const visible = msgs.map((item) => {
+      const out = {
+        from: item.from || "customer",
+        text: item.text,
+        type: item.type,
+        t: item.t
+      };
+      if (item.link) out.link = true;
+      return out;
+    });
+    visible.sort((a, b) => a.t - b.t);
     chats.push({
       id: "wa:" + phone,
       name: names.get(phone) || formatPhone(phone),
       phone: formatPhone(phone),
       source: "whatsapp",
-      messages: msgs.map((item) => ({
-        from: "customer",
-        text: item.text,
-        type: item.type,
-        t: item.t
-      }))
+      messages: visible
     });
   }
   chats.sort((a, b) => b.messages[b.messages.length - 1].t - a.messages[a.messages.length - 1].t);
   return chats;
+}
+
+function replyItems(lines, inboundByPhone) {
+  const items = [];
+  for (const line of lines || []) {
+    const reply = parseReplyLine(line);
+    if (!reply || !inboundByPhone.has(reply.phone)) continue;
+    items.push({
+      phone: reply.phone,
+      text: reply.text,
+      type: "text",
+      t: reply.t,
+      link: reply.link,
+      from: "agent"
+    });
+  }
+  return items;
+}
+
+function parseReplyLine(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch (err) {
+    return null;
+  }
+  const obj = asObject(record);
+  if (!obj) return null;
+  const phone = phoneDigits(obj.phone);
+  const text = clip(obj.text, MAX_OUTBOUND);
+  if (!phone || !text) return null;
+  const parsed = Date.parse(typeof obj.sentAt === "string" ? obj.sentAt : "");
+  return {
+    phone,
+    text,
+    link: obj.link === true,
+    t: Number.isFinite(parsed) ? parsed : 0
+  };
 }
 
 function parseLine(line) {
@@ -511,6 +718,89 @@ function clip(value, max) {
   if (typeof value !== "string") return "";
   const clean = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
   return clean.length > max ? clean.slice(0, max) : clean;
+}
+
+function cleanOutbound(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
+}
+
+function validPaymentLink(text) {
+  return /^https?:\/\/\S+\.\S+$/i.test(text);
+}
+
+function phoneFromChatId(id) {
+  if (typeof id !== "string") return "";
+  const match = /^wa:(\d{6,15})$/.exec(id.trim());
+  return match ? match[1] : "";
+}
+
+function acceptedWhatsApp(result) {
+  if (!result || typeof result.status !== "number") return false;
+  if (result.status < 200 || result.status >= 300) return false;
+  const body = asObject(result.body);
+  if (!body || body.error) return false;
+  if (!Array.isArray(body.messages) || !body.messages.length) return false;
+  const id = body.messages[0] && body.messages[0].id;
+  return typeof id === "string" && id.length > 0 && id.length <= 500;
+}
+
+function postWhatsApp(urlString, token, payload, allowNetwork) {
+  if (allowNetwork === false) return Promise.reject(new Error("graph network disabled"));
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(urlString);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (target.protocol !== "https:" && target.protocol !== "http:") {
+      reject(new Error("bad url"));
+      return;
+    }
+    const body = Buffer.from(JSON.stringify(payload));
+    const lib = target.protocol === "http:" ? http : https;
+    const req = lib.request({
+      method: "POST",
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "http:" ? 80 : 443),
+      path: target.pathname + target.search,
+      headers: {
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
+        "Content-Length": body.length
+      },
+      timeout: 15000
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          res.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let parsed = null;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          parsed = null;
+        }
+        resolve({ status: res.statusCode, body: parsed });
+      });
+      res.on("error", () => resolve({ status: res.statusCode || 0, body: null }));
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
 }
 
 if (require.main === module) {
