@@ -163,6 +163,35 @@ test("a model payment link is ignored and a photo match uses the catalog price",
   assert.match(unavailable.text, /https:\/\/graftonflowersqatar\.com\//);
 });
 
+test("wording is rejected when the price, name, or link is wrong", () => {
+  const now = new Date("2026-12-16T12:00:00.000Z");
+  const template = bot.resolveTurn({
+    text: "Hi I want to order flowers",
+    now: now,
+    firstReply: true,
+    catalog: CATALOG,
+    order: bot.emptyOrder()
+  }).text;
+  const price = bot.validateWording(["Cruz is QAR 999. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(price.ok, false);
+  assert.equal(price.reason, "validation_price");
+  const name = bot.validateWording(["Roseville is lovely. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(name.ok, false);
+  assert.equal(name.reason, "validation_name");
+  const foreign = bot.validateWording(["What would you like to order? https://pay.example.com/order/1"], { template, catalog: CATALOG, now });
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.reason, "validation_link");
+  const pay = bot.validateWording(["What would you like to order? https://graftonflowersqatar.com/en/checkout?order_id=GFTN-1"], { template, catalog: CATALOG, now });
+  assert.equal(pay.ok, false);
+  assert.equal(pay.reason, "validation_link");
+  const unavailable = bot.validateWording(["Unfortunately this is unavailable. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.reason, "validation_step");
+  const parts = bot.splitFallback("Hello, good afternoon.\nWhat would you like to order?\nhttps://graftonflowersqatar.com/");
+  assert.deepEqual(parts, ["Hello, good afternoon.", "What would you like to order?", "https://graftonflowersqatar.com/"]);
+  assert.ok(bot.bubblePauseMs("Hi") >= 1500 && bot.bubblePauseMs("Hi") <= 3000);
+});
+
 test("a general order request does not say the arrangement is unavailable", () => {
   const phrases = [
     "Hi I want to order flowers",

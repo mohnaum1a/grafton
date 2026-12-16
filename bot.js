@@ -864,6 +864,183 @@ function validModel(value) {
   return /^[A-Za-z0-9._:-]{1,80}$/.test(text) ? text : DEFAULT_MODEL;
 }
 
+const WORDING_PROMPT = [
+  "You write Grafton Flowers WhatsApp replies. The shop is in Qatar.",
+  "Voice: warm, short, polite, like British and Gulf customer service. Use Kindly and Okay, great when it fits. Few or no emojis. No markdown.",
+  "Answer the customer's latest question first when they asked something, then move the step forward.",
+  "The required meaning is mandatory. Do not skip a required question. Do not ask for a delivery date. Do not ask for a detail the step does not need.",
+  "Use only catalog names and their exact QAR prices. Use only https://graftonflowersqatar.com/ and the Instagram page if the step mentions them.",
+  "Never write a payment link, checkout URL, discount, coupon, or sold-out claim. There is no physical shop.",
+  "From 9 PM until 8 AM Qatar time the shop is closed and delivery starts at 10 AM on the coming morning. Do not promise delivery tonight while closed.",
+  "Return JSON only: {\"messages\":[\"short line\",\"optional second\",\"optional third\"]}. One to three short messages."
+].join("\n");
+
+const NAME_STOP = new Set([
+  "hello", "okay", "kindly", "qatar", "would", "please", "these", "there", "what", "delivery",
+  "today", "tomorrow", "morning", "evening", "afternoon", "grafton", "unfortunately", "available",
+  "message", "mobile", "number", "order", "flowers", "bouquet", "great", "sure", "noted", "closed",
+  "moment", "website", "arrangements", "arrangement", "standard", "minutes", "payment", "link", "active",
+  "preparation", "confirmed", "business", "hours", "visit", "trouble", "purchasing", "online",
+  "contact", "image", "whatsapp", "recipient", "gift", "card", "like", "help", "good", "time",
+  "more", "which", "share", "type", "send", "across", "details", "process", "once", "after",
+  "have", "when", "then", "here", "thanks", "thank", "sorry", "could", "should", "during", "your",
+  "with", "that", "this", "from", "will", "just", "been", "some", "chance", "look", "decide"
+]);
+
+function splitFallback(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  const parts = clean.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  if (parts.length <= 3) return parts;
+  const groups = [[], [], []];
+  parts.forEach((part, index) => {
+    groups[Math.min(2, Math.floor(index * 3 / parts.length))].push(part);
+  });
+  return groups.map((group) => group.join(" ")).filter(Boolean);
+}
+
+function bubblePauseMs(text) {
+  return Math.min(3000, 1500 + Math.min(1500, String(text || "").length * 12));
+}
+
+function buildWordingRequest(input) {
+  const catalog = Array.isArray(input.catalog) ? input.catalog : [];
+  const now = input.now instanceof Date ? input.now : new Date();
+  const lines = (Array.isArray(input.transcript) ? input.transcript : []).slice(-12).map((item) => {
+    const who = item && item.from === "agent" ? "Grafton" : item && item.from === "system" ? "Note" : "Customer";
+    return who + ": " + redactForModel(item && item.text);
+  });
+  const facts = catalog.map((product) => formatProduct(product) + " " + (product.url || "")).join("\n");
+  const closed = afterClose(now);
+  return {
+    model: validModel(input.model),
+    response_format: { type: "json_object" },
+    messages: [
+      {
+        role: "system",
+        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". Shop is " + (closed ? "closed" : "open") + ". Coming delivery: " + (closed ? comingDelivery(now) : "today during business hours") + ".\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
+      },
+      {
+        role: "user",
+        content: (lines.join("\n") || "Customer: (empty)") + "\n\nStep: write the reply.\nRequired meaning:\n" + String(input.template || "") + "\n\nReturn JSON only."
+      }
+    ]
+  };
+}
+
+function parseWordingMessages(raw) {
+  const parsed = parseModelContent(raw);
+  if (!parsed || !Array.isArray(parsed.messages)) return null;
+  const messages = parsed.messages.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()).slice(0, 3);
+  return messages.length ? messages : null;
+}
+
+function wordingStep(template) {
+  const text = String(template || "");
+  if (/gift card message sent across|have a gift card/i.test(text)) return "gift-ask";
+  if (/type the gift card message/i.test(text)) return "gift-text";
+  if (/15 minutes/i.test(text)) return "payment";
+  if (/unavailable at the moment/i.test(text)) return "unavailable";
+  if (/physical store/i.test(text)) return "shop";
+  if (/type your message/i.test(text)) return "voice";
+  if (/just been some time/i.test(text)) return "nudge";
+  if (/What would you like to order\?/i.test(text)) return "ask-order";
+  if (/90 minutes/i.test(text)) return "asap";
+  if (/closed at the moment/i.test(text)) return "closed";
+  if (/recipient's mobile number/i.test(text)) return "logistics";
+  if (/which one would you like|which one you would like/i.test(text)) return "which";
+  if (/send the photo again/i.test(text)) return "resend-photo";
+  if (/deliver to this location/i.test(text)) return "location";
+  return "greet";
+}
+
+function conveysStep(template, body) {
+  const step = wordingStep(template);
+  const checks = {
+    "gift-ask": /gift card/i,
+    "gift-text": /gift card/i,
+    payment: /15 minutes/i,
+    unavailable: /unavailable/i,
+    "ask-order": /what would you like to order/i,
+    asap: /90 minutes/i,
+    closed: /closed/i,
+    shop: /store|delivery/i,
+    voice: /type/i,
+    nudge: /time|website|graftonflowersqatar\.com/i,
+    logistics: /mobile|number|time/i,
+    which: /which/i,
+    "resend-photo": /photo|name/i,
+    location: /location|deliver/i,
+    greet: /help|order|flowers/i
+  };
+  const extra = [];
+  if (/10 AM/i.test(template)) extra.push(/10\s*AM/i);
+  if (/graftonflowersqatar\.com/i.test(template) && step === "ask-order") extra.push(/graftonflowersqatar\.com/i);
+  const main = checks[step];
+  if (main && !main.test(body)) return false;
+  return extra.every((pattern) => pattern.test(body));
+}
+
+function unknownArrangement(text, catalog) {
+  const words = String(text || "").match(/\b[A-Z][a-z]{3,}\b/g) || [];
+  const known = new Set((catalog || []).map((product) => product.name.toLowerCase()));
+  for (const word of words) {
+    const lower = word.toLowerCase();
+    if (NAME_STOP.has(lower) || known.has(lower)) continue;
+    if ((catalog || []).some((product) => product.name.toLowerCase().split(/\s+/).indexOf(lower) !== -1)) continue;
+    return word;
+  }
+  return "";
+}
+
+function pricesMatch(text, catalog) {
+  const body = String(text || "");
+  const named = (catalog || []).filter((product) => new RegExp("\\b" + escapeRegExp(product.name) + "\\b", "i").test(body));
+  const amounts = [];
+  const found = body.matchAll(/QAR\s*(\d+)/gi);
+  for (const match of found) amounts.push(Number(match[1]));
+  for (const amount of amounts) {
+    if (!named.some((product) => product.priceQar === amount)) return false;
+  }
+  for (const product of named) {
+    const near = body.match(new RegExp("\\b" + escapeRegExp(product.name) + "\\b[^\\n]{0,48}?QAR\\s*(\\d+)", "i"));
+    if (near && Number(near[1]) !== product.priceQar) return false;
+  }
+  return true;
+}
+
+function contradictsHours(text, template, now) {
+  const body = String(text || "");
+  if (afterClose(now)) {
+    if (/\bwe are open\b/i.test(body)) return true;
+    if (/\b90 minutes\b/i.test(body) && !/90 minutes/i.test(template)) return true;
+    if (/\bdelivered today\b/i.test(body) && !/10\s*AM/i.test(body)) return true;
+  }
+  return false;
+}
+
+function validateWording(messages, spec) {
+  const catalog = Array.isArray(spec && spec.catalog) ? spec.catalog : [];
+  const template = spec && spec.template ? String(spec.template) : "";
+  const now = spec && spec.now instanceof Date ? spec.now : new Date();
+  if (!Array.isArray(messages) || !messages.length || messages.length > 3) return { ok: false, reason: "invalid_json" };
+  const clean = [];
+  for (const message of messages) {
+    const text = typeof message === "string" ? message.trim() : "";
+    if (!text || text.length > 420) return { ok: false, reason: "validation_length" };
+    if (containsPaymentLink(text) || !isSafeBotText(text)) return { ok: false, reason: "validation_link" };
+    if (/\b(?:discount|coupon|%\s*off|promo code|sold-?out)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
+    if (/\bunavailable\b/i.test(text) && !/\bunavailable\b/i.test(template)) return { ok: false, reason: "validation_step" };
+    if (/\b(?:we have a (?:physical )?store|visit our shop|our shop is at)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
+    if (unknownArrangement(text, catalog)) return { ok: false, reason: "validation_name" };
+    if (!pricesMatch(text, catalog)) return { ok: false, reason: "validation_price" };
+    if (contradictsHours(text, template, now)) return { ok: false, reason: "validation_closed" };
+    clean.push(text);
+  }
+  if (!conveysStep(template, clean.join("\n"))) return { ok: false, reason: "validation_step" };
+  return { ok: true, messages: clean };
+}
+
 function labelForReason(reason) {
   if (reason === "complaint" || reason === "refund") return "Complaint";
   if (reason === "paid") return "Payment";
@@ -896,6 +1073,11 @@ module.exports = {
   detailsComplete,
   missingDetails,
   resolveTurn,
+  splitFallback,
+  bubblePauseMs,
+  buildWordingRequest,
+  parseWordingMessages,
+  validateWording,
   shouldNudge,
   intentionalHuman,
   nudgeText,

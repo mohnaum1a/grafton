@@ -56,7 +56,10 @@ async function withServer(opts, fn) {
     verifyToken: "",
     inboxPassword: "",
     accessToken: "",
-    allowGraphNetwork: false
+    allowGraphNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false
   }, opts));
   const port = await listen(server);
   try {
@@ -835,7 +838,10 @@ test("WHATSAPP_ACCESS_TOKEN from the environment is sent only to the local stand
           method: "POST",
           body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env-2", timestamp: "1710000002", type: "text", text: { body: "Still there" } }] })
         });
-        const call = calls[0] || {};
+        const textCalls = calls.filter((item) => {
+          try { return JSON.parse(item.body).type === "text"; } catch (err) { return false; }
+        });
+        const call = textCalls[0] || {};
         console.log(JSON.stringify({
           inbound: inbound.status,
           sent: sent.status,
@@ -847,7 +853,7 @@ test("WHATSAPP_ACCESS_TOKEN from the environment is sent only to the local stand
           repliesHasText: replies.includes("Env token reply"),
           repliesHasToken: replies.includes("env-test-token-not-real"),
           listedHasToken: listedBody.includes("env-test-token-not-real"),
-          calls: calls.length,
+          calls: textCalls.length,
           callMethod: call.method || "",
           callUrl: call.url || "",
           callAuth: call.authorization || "",
@@ -1103,7 +1109,8 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     staff: staffOptions(),
     awaitBot: true,
     allowCatalogNetwork: false,
-    whatsappRequest: () => {
+    whatsappRequest: (info) => {
+      if (info && info.payload && info.payload.typing_indicator) return acceptedGraph("wamid.NO");
       calls += 1;
       return acceptedGraph("wamid.NO");
     }
@@ -1518,7 +1525,8 @@ const BOT_CATALOG = [
   { name: "Pearl", url: "https://graftonflowersqatar.com/en/product/pearl-legacy-17", image: "https://graftonflowersqatar.com/api/media/pearl/640.webp", priceQar: 550 }
 ];
 
-function recentPayload(phone, id, message) {
+function recentPayload(phone, id, message, atMs) {
+  const seconds = Math.floor((Number.isFinite(atMs) ? atMs : Date.now()) / 1000);
   return JSON.stringify({
     object: "whatsapp_business_account",
     entry: [{
@@ -1528,7 +1536,7 @@ function recentPayload(phone, id, message) {
           messages: [Object.assign({
             from: phone,
             id,
-            timestamp: String(Math.floor(Date.now() / 1000))
+            timestamp: String(seconds)
           }, message)]
         }
       }]
@@ -1572,11 +1580,13 @@ test("the bot stays quiet while a chat is in Human mode", async () => {
     }));
     assert.equal(posted.status, 200);
     assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
-    assert.equal(ai, 0);
-    assert.equal(wa, 1);
+    assert.equal(ai, 1);
+    assert.ok(wa >= 1 && wa <= 3);
+    const sentWhileBot = wa;
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
     assert.equal(listed.chats[0].mode, "bot");
-    assert.deepEqual(listed.chats[0].messages.map((item) => item.from), ["customer", "agent"]);
+    assert.equal(listed.chats[0].messages[0].from, "customer");
+    assert.ok(listed.chats[0].messages.slice(1).every((item) => item.from === "agent"));
     const saved = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
     saved.chats["97455551212"].mode = "human";
     fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(saved));
@@ -1585,8 +1595,8 @@ test("the bot stays quiet while a chat is in Human mode", async () => {
       text: { body: "I would like the Pearl" }
     }));
     assert.equal(kept.status, 200);
-    assert.equal(ai, 0);
-    assert.equal(wa, 1);
+    assert.equal(ai, 1);
+    assert.equal(wa, sentWhileBot);
     const after = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
     assert.equal(after.chats[0].mode, "human");
   });
@@ -1625,10 +1635,10 @@ test("the bot does not send a payment link", async () => {
       text: { body: "Is this arrangement available?" }
     }));
     assert.equal(posted.status, 200);
-    assert.equal(seen.length, 1);
-    const body = seen[0].payload.text.body;
-    assert.equal(seen[0].payload.text.preview_url, false);
-    assert.equal(seen[0].url, GRAPH_URL);
+    assert.ok(seen.length >= 1 && seen.length <= 3);
+    const body = seen.map((item) => item.payload.text.body).join("\n");
+    assert.ok(seen.every((item) => item.payload.text.preview_url === false));
+    assert.ok(seen.every((item) => item.url === GRAPH_URL));
     assert.match(body, /Cruz is available \(QAR 340\)/);
     assert.match(body, /gift card message sent across/);
     assert.doesNotMatch(body, /pay\.example|checkout|order_id|access=|https?:\/\//i);
@@ -1724,7 +1734,11 @@ test("a missing OpenAI key does not break the inbox or a manual reply", async ()
     assert.equal(posted.status, 200);
     assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
     assert.equal(ai, 0);
-    assert.equal(seen.length, 0);
+    const fallback = seen.map((item) => item.payload.text.body).join("\n");
+    assert.match(fallback, /good (morning|afternoon|evening)/);
+    assert.match(fallback, /Pastel is available \(QAR 460\)/);
+    assert.match(fallback, /gift card/);
+    const botSends = seen.length;
     const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
     assert.equal(human.status, 200);
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
@@ -1738,15 +1752,14 @@ test("a missing OpenAI key does not break the inbox or a manual reply", async ()
       link: true
     }), auth);
     assert.equal(link.status, 200);
-    assert.equal(seen.length, 2);
-    assert.equal(seen[1].payload.text.preview_url, true);
+    assert.equal(seen.length, botSends + 2);
+    assert.equal(seen[seen.length - 1].payload.text.preview_url, true);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const chat = listed.chats.find((item) => item.id === "wa:97455551212");
     assert.equal(chat.mode, "human");
-    assert.deepEqual(chat.messages.filter((item) => item.from === "agent").map((item) => item.text), [
-      "A person is replying.",
-      "https://pay.example.com/order/staff"
-    ]);
+    const agentTexts = chat.messages.filter((item) => item.from === "agent").map((item) => item.text);
+    assert.equal(agentTexts[agentTexts.length - 2], "A person is replying.");
+    assert.equal(agentTexts[agentTexts.length - 1], "https://pay.example.com/order/staff");
     const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
     assert.equal(state.chats["97455550000"].notes[0].text, "Keep this note");
     assert.equal(state.chats["97455550000"].labels[0], "Order help");
@@ -1759,6 +1772,7 @@ test("a missing OpenAI key does not break the inbox or a manual reply", async ()
 
 test("collected order details wait for a person and an old message is not answered", async () => {
   const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
   await withServer({
     inboxPassword: INBOX_PASSWORD,
     accessToken: "unit-test-token",
@@ -1768,48 +1782,43 @@ test("collected order details wait for a person and an old message is not answer
     catalog: BOT_CATALOG,
     allowCatalogNetwork: false,
     allowOpenAINetwork: false,
+    clock: () => now,
     whatsappRequest: (info) => {
       seen.push(info.payload.text.body);
       return acceptedGraph("wamid.ORDER");
     },
     openaiRequest: () => {
-      throw new Error("named arrangements do not need a model call");
+      throw new Error("wording falls back to the step text");
     }
   }, async (port) => {
     const auth = await session(port, "inbox", INBOX_PASSWORD);
-    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.HI", {
-      type: "text",
-      text: { body: "Hello" }
-    }));
+    const customer = (id, body) => recentPayload("97455551212", id, { type: "text", text: { body } }, now);
+    await req(port, "POST", "/webhook", customer("wamid.HI", "Hello"));
     await switchBot(port, auth, "97455551212");
-    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.WANT", {
-      type: "text",
-      text: { body: "I would like the Pastel" }
-    }));
-    assert.equal(seen.length, 2);
-    assert.match(seen[0], /good (morning|afternoon|evening)/);
-    assert.match(seen[1], /Pastel is available \(QAR 460\)/);
-    assert.match(seen[1], /gift card message sent across/);
-    assert.doesNotMatch(seen[1], /recipient's mobile number|\bdate\b|https?:\/\//i);
+    const afterHello = seen.join("\n");
+    await req(port, "POST", "/webhook", customer("wamid.WANT", "I would like the Pastel"));
+    const pastelText = seen.filter((line) => /Pastel is available|gift card message sent across/.test(line)).join("\n");
+    assert.match(afterHello, /good afternoon/);
+    assert.match(pastelText, /Pastel is available \(QAR 460\)/);
+    assert.match(pastelText, /gift card message sent across/);
+    assert.doesNotMatch(pastelText, /recipient's mobile number|\bdate\b|https?:\/\//i);
 
-    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARD", {
-      type: "text",
-      text: { body: "No need gift card" }
-    }));
-    assert.match(seen[2], /Okay, noted/);
-    assert.match(seen[2], /recipient's mobile number/);
-    assert.match(seen[2], /time you would like it delivered/);
-    assert.doesNotMatch(seen[2], /https?:\/\//);
+    const beforeCard = seen.length;
+    await req(port, "POST", "/webhook", customer("wamid.CARD", "No need gift card"));
+    const cardText = seen.slice(beforeCard).join("\n");
+    assert.match(cardText, /Okay, noted/);
+    assert.match(cardText, /recipient's mobile number/);
+    assert.match(cardText, /time you would like it delivered/);
+    assert.doesNotMatch(cardText, /https?:\/\//);
 
-    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.TIME", {
-      type: "text",
-      text: { body: "55551212 at 5 pm" }
-    }));
-    assert.match(seen[3], /send you a payment link over/);
-    assert.match(seen[3], /active for 15 minutes/);
-    assert.match(seen[3], /preparation of the arrangement can start/);
-    assert.match(seen[3], /during business hours, at 5 pm/);
-    assert.doesNotMatch(seen[3], /https?:\/\/|\bdate\b/i);
+    const beforeTime = seen.length;
+    await req(port, "POST", "/webhook", customer("wamid.TIME", "55551212 at 5 pm"));
+    const timeText = seen.slice(beforeTime).join("\n");
+    assert.match(timeText, /send you a payment link over/);
+    assert.match(timeText, /active for 15 minutes/);
+    assert.match(timeText, /preparation of the arrangement can start/);
+    assert.match(timeText, /during business hours, at 5 pm/);
+    assert.doesNotMatch(timeText, /https?:\/\/|\bdate\b/i);
 
     const paused = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const chat = paused.chats.find((item) => item.id === "wa:97455551212");
@@ -1817,12 +1826,10 @@ test("collected order details wait for a person and an old message is not answer
     assert.equal(chat.labels.includes("Payment"), true);
     assert.equal(chat.messages.some((item) => item.staffName === "Bot"), true);
 
-    const again = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.LATER", {
-      type: "text",
-      text: { body: "Please send it" }
-    }));
+    const waiting = seen.length;
+    const again = await req(port, "POST", "/webhook", customer("wamid.LATER", "Please send it"));
     assert.equal(again.status, 200);
-    assert.equal(seen.length, 4);
+    assert.equal(seen.length, waiting);
 
     const pay = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
@@ -1845,13 +1852,13 @@ test("collected order details wait for a person and an old message is not answer
     assert.equal(stale.status, 200);
     assert.equal(seen.length, beforeStale);
 
-    const duplicate = recentPayload("97455551212", "wamid.ONCE", { type: "text", text: { body: "Hello again" } });
+    const duplicate = customer("wamid.ONCE", "Hello again");
     await req(port, "POST", "/webhook", duplicate);
     await req(port, "POST", "/webhook", duplicate);
-    assert.equal(seen.length, beforeStale + 1);
-    assert.match(seen[seen.length - 1], /send you a payment link over/);
-    assert.doesNotMatch(seen[seen.length - 1], /https?:\/\//);
-    assert.doesNotMatch(seen.slice(0, 4).join("\n"), /pay\.example|66635344|checkout/);
+    const againText = seen.slice(beforeStale).join("\n");
+    assert.match(againText, /send you a payment link over/);
+    assert.doesNotMatch(againText, /https?:\/\//);
+    assert.doesNotMatch(seen.slice(0, beforeTime).join("\n"), /pay\.example|66635344|checkout/);
   });
 });
 
@@ -1883,12 +1890,14 @@ test("a browse reply names arrangements in text and an after-hours hello offers 
         text: { body: "can I see what you have?" }
       }]
     }));
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].type, "text");
-    assert.match(seen[0].text.body, /These are available:/);
-    assert.match(seen[0].text.body, /Cruz \(QAR 340\)/);
-    assert.match(seen[0].text.body, /https:\/\/graftonflowersqatar\.com\//);
-    assert.doesNotMatch(seen[0].text.body, /checkout|pay\.example/);
+    const browse = seen.map((item) => item.text.body).join("\n");
+    assert.ok(seen.length >= 1 && seen.length <= 3);
+    assert.ok(seen.every((item) => item.type === "text"));
+    assert.match(browse, /These are available:/);
+    assert.match(browse, /Cruz \(QAR 340\)/);
+    assert.match(browse, /https:\/\/graftonflowersqatar\.com\//);
+    assert.doesNotMatch(browse, /checkout|pay\.example/);
+    const browseCount = seen.length;
 
     now = Date.parse("2026-12-16T18:30:00.000Z");
     await req(port, "POST", "/webhook", JSON.stringify({
@@ -1900,12 +1909,12 @@ test("a browse reply names arrangements in text and an after-hours hello offers 
         text: { body: "Hi" }
       }]
     }));
-    assert.equal(seen.length, 2);
-    assert.equal(seen[1].type, "text");
-    assert.match(seen[1].text.body, /closed at the moment/);
-    assert.match(seen[1].text.body, /10 AM tomorrow/);
-    assert.match(seen[1].text.body, /https:\/\/graftonflowersqatar\.com\//);
-    assert.doesNotMatch(seen[1].text.body, /7:30|7\.30/);
+    const late = seen.slice(browseCount).map((item) => item.text.body).join("\n");
+    assert.ok(seen.length > browseCount);
+    assert.match(late, /closed at the moment/);
+    assert.match(late, /10 AM tomorrow/);
+    assert.match(late, /https:\/\/graftonflowersqatar\.com\//);
+    assert.doesNotMatch(late, /7:30|7\.30/);
   });
 });
 
@@ -1943,20 +1952,21 @@ test("the bot nudges once after 60 minutes and stays quiet in Human mode", async
         text: { body: "Hi" }
       }]
     }));
-    assert.equal(seen.length, 1);
+    const greeted = seen.length;
+    assert.match(seen.join("\n"), /good afternoon/);
     await nudge();
-    assert.equal(seen.length, 1);
+    assert.equal(seen.length, greeted);
     now += 60 * 60 * 1000;
     await nudge();
-    assert.equal(seen.length, 2);
-    assert.match(seen[1], /just been some time/);
+    assert.equal(seen.length, greeted + 1);
+    assert.match(seen[greeted], /just been some time/);
     await nudge();
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, greeted + 1);
     const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
     assert.equal(human.status, 200);
     now += 60 * 60 * 1000;
     await nudge();
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, greeted + 1);
   });
 });
 
@@ -2054,3 +2064,210 @@ function stateAfterStaff(dir) {
   state.chats["97455550011"].notes.push({ t: 9, text: "Aquaman took over this chat. Bot paused." });
   fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(state));
 }
+
+test("unsafe model wording falls back to the step text and a photo can still be unavailable", async () => {
+  const seen = [];
+  const reasons = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  const original = console.error;
+  console.error = (line) => reasons.push(String(line));
+  try {
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      openaiApiKey: "test-openai-key",
+      awaitBot: true,
+      catalog: BOT_CATALOG,
+      allowCatalogNetwork: false,
+      clock: () => now,
+      whatsappRequest: (info) => {
+        seen.push(info.payload);
+        return acceptedGraph("wamid.WORD");
+      },
+      openaiRequest: (info) => {
+        const raw = JSON.stringify(info.payload);
+        if (raw.includes("Required meaning")) {
+          if (raw.includes("unavailable at the moment")) {
+            return modelBody(JSON.stringify({
+              messages: ["Unfortunately this arrangement is unavailable at the moment. https://pay.example.com/order/1"]
+            }));
+          }
+          return modelBody(JSON.stringify({
+            messages: ["Cruz is QAR 999. What would you like to order? https://graftonflowersqatar.com/"]
+          }));
+        }
+        return modelBody(JSON.stringify({ action: "reply", available: false, suggestions: ["Pearl"] }));
+      }
+    }, async (port) => {
+      await req(port, "POST", "/webhook", recentPayload("97455551212", "order", {
+        type: "text",
+        text: { body: "Hi I want to order flowers" }
+      }, now));
+      const joined = seen.filter((item) => item.type === "text").map((item) => item.text.body).join("\n");
+      assert.match(joined, /What would you like to order\?/);
+      assert.match(joined, /Cruz \(QAR 340\)/);
+      assert.doesNotMatch(joined, /unavailable|QAR 999|pay\.example/i);
+      seen.length = 0;
+      await req(port, "POST", "/webhook", recentPayload("97455551313", "photo", {
+        type: "image",
+        image: { id: "media-1", mime_type: "image/jpeg", caption: "Do you have this one?" }
+      }, now));
+      const photo = seen.filter((item) => item.type === "text").map((item) => item.text.body).join("\n");
+      assert.match(photo, /unavailable at the moment/);
+      assert.match(photo, /Pearl \(QAR 550\)/);
+      assert.doesNotMatch(photo, /QAR 999|pay\.example/i);
+    });
+    assert.ok(reasons.includes("bot wording fallback: validation_price"));
+    assert.ok(reasons.includes("bot wording fallback: validation_link"));
+    assert.equal(reasons.some((line) => /QAR 999|pay\.example|order flowers|this one/.test(line)), false);
+  } finally {
+    console.error = original;
+  }
+});
+
+test("quick messages are answered once and a failed typing indicator does not block the reply", async () => {
+  const seen = [];
+  let wordingCalls = 0;
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  const combined = [
+    "Hello, good afternoon.",
+    "What would you like to order? Cruz is QAR 340, Pastel is QAR 460, and Pearl is QAR 550.",
+    "There are a lot more arrangements on https://graftonflowersqatar.com/."
+  ];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    replyDelayMs: 60,
+    typingIndicator: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      if (info.payload && info.payload.typing_indicator) throw new Error("typing down");
+      return acceptedGraph("wamid.DEBOUNCE");
+    },
+    openaiRequest: () => {
+      wordingCalls += 1;
+      return modelBody(JSON.stringify({ messages: combined }));
+    }
+  }, async (port) => {
+    const first = req(port, "POST", "/webhook", recentPayload("97455551212", "a", {
+      type: "text",
+      text: { body: "Hi" }
+    }, now));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = req(port, "POST", "/webhook", recentPayload("97455551212", "b", {
+      type: "text",
+      text: { body: "I want to order flowers" }
+    }, now));
+    const results = await Promise.all([first, second]);
+    assert.equal(results[0].status, 200);
+    assert.equal(results[1].status, 200);
+    const texts = seen.filter((item) => item.type === "text").map((item) => item.text.body);
+    assert.deepEqual(texts, combined);
+    assert.equal(wordingCalls, 1);
+    const reads = seen.filter((item) => item && item.status === "read");
+    assert.deepEqual(reads.map((item) => item.message_id).sort(), ["a", "b"]);
+    assert.ok(reads.every((item) => item.messaging_product === "whatsapp" && item.typing_indicator && item.typing_indicator.type === "text"));
+  });
+});
+
+test("five conversations use the model wording when it matches the step", async () => {
+  const seen = [];
+  const asked = [];
+  let now = Date.parse("2026-12-16T09:00:00.000Z");
+  const orderReply = [
+    "Hello, good afternoon.",
+    "What would you like to order? Cruz is QAR 340, Pastel is QAR 460, and Pearl is QAR 550.",
+    "There are a lot more arrangements on https://graftonflowersqatar.com/."
+  ];
+  const giftReply = [
+    "Okay, great, Pastel is available (QAR 460).",
+    "Would you like to have a gift card message sent across, please?"
+  ];
+  const notedReply = [
+    "Okay, noted.",
+    "Kindly share the recipient's mobile number and the time you would like it delivered.",
+    "The order will be delivered today, during business hours."
+  ];
+  const paymentReply = [
+    "Okay, now that we have the details, I'm just going to send you a payment link over. Please note that the payment link will be active for 15 minutes.",
+    "Once the payment is done, the order can be confirmed and preparation of the arrangement can start.",
+    "Okay, sure, but we do have a standard delivery time of 90 minutes, but we will try and deliver it as soon as possible."
+  ];
+  const closedReply = [
+    "Hello, good evening.",
+    "We are closed at the moment, but you can place an order now and it can be delivered tomorrow. Delivery starts from 10 AM tomorrow.",
+    "Would you like to visit https://graftonflowersqatar.com/?"
+  ];
+  const unavailableReply = [
+    "Unfortunately this arrangement is unavailable at the moment.",
+    "Pearl is available (QAR 550). Please let me know which one you would like.",
+    "You can also look at https://graftonflowersqatar.com/."
+  ];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload.text.body);
+      return acceptedGraph("wamid.EXAMPLE");
+    },
+    openaiRequest: (info) => {
+      const raw = JSON.stringify(info.payload);
+      if (!raw.includes("Required meaning")) {
+        return modelBody(JSON.stringify({ action: "reply", available: false, suggestions: ["Pearl"] }));
+      }
+      const meaning = info.payload.messages[1].content;
+      asked.push(meaning);
+      let messages = null;
+      if (/unavailable at the moment/.test(meaning)) messages = unavailableReply;
+      else if (/15 minutes/.test(meaning)) messages = paymentReply;
+      else if (/Okay, noted/.test(meaning)) messages = notedReply;
+      else if (/gift card message sent across/.test(meaning)) messages = giftReply;
+      else if (/What would you like to order/.test(meaning)) messages = orderReply;
+      else if (/closed at the moment/.test(meaning)) messages = closedReply;
+      return modelBody(JSON.stringify({ messages }));
+    }
+  }, async (port) => {
+    const send = (phone, id, body, message) => req(port, "POST", "/webhook", recentPayload(phone, id, message || {
+      type: "text",
+      text: { body }
+    }, now));
+
+    await send("97455551212", "ex-order", "Hi I want to order flowers");
+    assert.deepEqual(seen.splice(0), orderReply);
+
+    await send("97455551313", "ex-pastel", "I would like the Pastel");
+    assert.deepEqual(seen.splice(0), giftReply);
+    await send("97455551313", "ex-card", "No need gift card");
+    assert.deepEqual(seen.splice(0), notedReply);
+    await send("97455551313", "ex-asap", "55551212 as soon as possible");
+    assert.deepEqual(seen.splice(0), paymentReply);
+
+    await send("97455551414", "ex-photo", "", {
+      type: "image",
+      image: { id: "media-9", mime_type: "image/jpeg", caption: "Do you have this one?" }
+    });
+    assert.deepEqual(seen.splice(0), unavailableReply);
+
+    now = Date.parse("2026-12-16T18:30:00.000Z");
+    await send("97455551515", "ex-closed", "Hi");
+    assert.deepEqual(seen.splice(0), closedReply);
+
+    assert.ok(asked.some((item) => item.includes("Customer: Hi I want to order flowers") && item.includes("Required meaning:") && item.includes("What would you like to order?")));
+    assert.ok(asked.some((item) => item.includes("Required meaning:") && item.includes("gift card message sent across")));
+    assert.ok(asked.some((item) => item.includes("15 minutes") && item.includes("90 minutes")));
+    assert.ok(asked.some((item) => item.includes("10 AM tomorrow")));
+    assert.ok(asked.some((item) => item.includes("unavailable at the moment")));
+    assert.equal(asked.some((item) => /pay\.example|checkout|order_id|access=/.test(item)), false);
+    assert.equal(seen.length, 0);
+  });
+});
