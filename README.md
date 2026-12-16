@@ -6,14 +6,16 @@ Inbox for WhatsApp messages sent to +974 3348 9933.
 node server.js
 ```
 
-The inbox page, `GET /api/messages`, `POST /api/reply`, and `POST /api/chat` use HTTP Basic auth. `GET /webhook` and `POST /webhook` stay public, as do `/privacy`, `/data-deletion`, and `/icon.png`.
+The inbox page, `GET /api/messages`, `POST /api/reply`, and `POST /api/chat` require a session from the sign-in page. `GET /webhook` and `POST /webhook` stay public, as do `/privacy`, `/data-deletion`, `/icon.png`, and `/login`.
 
 ## Sign-in
 
-- **Owner.** Any username and `INBOX_PASSWORD`. This is the existing shared login.
+Open `/login`. The form asks for a username and a password. A matching staff username and password is checked first. Any other username with `INBOX_PASSWORD` still opens the inbox as Owner, so the current login is not locked out.
+
+- **Owner.** Any username that is not a staff username, and `INBOX_PASSWORD`.
 - **Staff.** Four customer-service sign-ins. The username and display name default to Ironman, Aquaman, Wolverine, and Hulk, in that order. A staff account can sign in only when its password is set.
 
-A matching staff username and password is checked first. Any other username with `INBOX_PASSWORD` still opens the inbox as Owner, so the current login is not locked out.
+Sign out is a button in the inbox. It deletes that session on the server and returns to the sign-in page, so the next person can sign in on the same computer. The browser's HTTP Basic prompt is not used.
 
 Each reply sent on a real WhatsApp chat stores the signed-in person and shows that name on the message. Assignment, labels, and the Bot/Human switch are stored on the server.
 
@@ -36,6 +38,7 @@ The server writes these files under `DATA_DIR`:
 - `events.jsonl` — incoming WhatsApp deliveries
 - `replies.jsonl` — outbound replies, including which person sent each one
 - `inbox-state.json` — assignment, labels, Bot/Human mode, and takeover notes
+- `sessions.json` — signed-in sessions, so Sign out can end one session without removing chats
 
 If `DATA_DIR` is unset, the directory is `webhook-data` next to `server.js`. That folder is on the app disk. Render replaces that disk on deploy and restart, so the files do not survive there.
 

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sign in – Grafton Flowers</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css"></head>
+<body class="login-page">
+<main class="login-wrap">
+  <form class="login-card" id="loginForm">
+    <h1>Grafton Flowers</h1>
+    <p>Sign in to the team inbox. Staff use Ironman, Aquaman, Wolverine, or Hulk. The owner can use any other username with the inbox password.</p>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button class="primary" type="submit">Sign in</button>
+    <div class="err" id="loginErr" role="alert"></div>
+    <p class="login-links"><a href="/privacy">Privacy</a> · <a href="/data-deletion">Data deletion</a></p>
+  </form>
+</main>
+<script>
+document.getElementById("loginForm").addEventListener("submit", async function (event) {
+  event.preventDefault();
+  var err = document.getElementById("loginErr");
+  err.textContent = "";
+  var username = document.getElementById("username").value;
+  var password = document.getElementById("password").value;
+  try {
+    var response = await fetch("/api/login", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: username, password: password })
+    });
+    if (!response.ok) {
+      err.textContent = "That username or password is not recognized.";
+      return;
+    }
+    location.href = "/";
+  } catch (e) {
+    err.textContent = "Sign-in could not be completed.";
+  }
+});
+</script>
+</body></html>
