@@ -32,8 +32,9 @@ const SYSTEM_PROMPT = [
   "A complaint, a refund, or a custom arrangement that is not in the catalog must be handed to a person.",
   "Return JSON only with keys action, available, productName, suggestions.",
   "action is reply, handover_complaint, handover_refund, or handover_custom.",
-  "available is true only when productName is exactly one catalog name and the photo or words match it. Otherwise available is false and productName is empty.",
-  "suggestions is up to 3 catalog names when available is false, otherwise an empty array."
+  "available is true only when productName is exactly one catalog name and the photo or the customer's words match that one arrangement.",
+  "available is false only when the customer sent a photo or named one specific arrangement that is not in the catalog. A general request to order flowers, with no photo and no arrangement name, is not an unavailable item.",
+  "suggestions is up to 3 catalog names when a specific item is unavailable, otherwise an empty array."
 ].join("\n");
 
 function emptyOrder() {
@@ -455,6 +456,16 @@ function sampleArrangements(catalog) {
   return picked;
 }
 
+function orderIntentBody(catalog, now) {
+  const lines = ["What would you like to order?"];
+  const samples = sampleArrangements(catalog);
+  if (samples.length) lines.push("These are available: " + samples.map(formatProduct).join(", ") + ".");
+  lines.push("There are a lot more arrangements on the website.");
+  lines.push(WEBSITE_URL);
+  if (afterClose(now)) return closedLine(now) + "\n" + lines.join("\n");
+  return lines.join("\n");
+}
+
 function browseText(products) {
   const lines = [];
   if (products.length) {
@@ -490,6 +501,21 @@ function isGreetingOnly(text) {
 
 function isYes(text) {
   return /^(?:yes|yeah|yep|yup|sure|ok|okay|please)[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function wantsGeneralOrder(text) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (!value || value.length > 180) return false;
+  const stripped = value.replace(/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day))[,!.\s]+/i, "");
+  return /^(?:i want to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|i(?:'d| would) like to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|can i order(?:\s+(?:some\s+)?flowers?)?|i want to send(?:\s+(?:some\s+)?flowers?)?|i(?:'d| would) like to send(?:\s+(?:some\s+)?flowers?)?|order please|please order)[.!\s]*$/i.test(stripped);
+}
+
+function refersToSpecificArrangement(text, catalog) {
+  if (findNamedProducts(text, catalog).length) return true;
+  if (/\b(?:this|that)\s+(?:one|arrangement|bouquet|flower|design)\b/i.test(text)) return true;
+  if (/\b(?:this one|that one)\b/i.test(text)) return true;
+  if (/https?:\/\/\S+/i.test(text)) return true;
+  return false;
 }
 
 function wantsToBrowse(text) {
@@ -695,6 +721,10 @@ function resolveTurn(input) {
     return startGift(order, tone);
   }
 
+  if (!order.productName && !input.hasImage && wantsGeneralOrder(text)) {
+    order.stage = "ask-item";
+    return sendDecision(order, withTone(orderIntentBody(catalog, tone.now), tone));
+  }
   if (!order.productName && isYes(text) && !input.hasImage) {
     order.stage = "ask-item";
     return sendDecision(order, withTone("What would you like to order?", tone));
@@ -718,6 +748,10 @@ function resolveTurn(input) {
     return startGift(order, tone);
   }
   if (applied.action === "unavailable") {
+    if (!input.hasImage && !refersToSpecificArrangement(text, catalog)) {
+      order.stage = "ask-item";
+      return sendDecision(order, withTone(orderIntentBody(catalog, tone.now), tone));
+    }
     order.stage = "browsing";
     return sendDecision(order, withTone(unavailableText(applied.suggestions), tone));
   }

@@ -163,6 +163,46 @@ test("a model payment link is ignored and a photo match uses the catalog price",
   assert.match(unavailable.text, /https:\/\/graftonflowersqatar\.com\//);
 });
 
+test("a general order request does not say the arrangement is unavailable", () => {
+  const phrases = [
+    "Hi I want to order flowers",
+    "I want to order flowers",
+    "can I order flowers",
+    "I'd like to order a bouquet",
+    "I want to send flowers",
+    "order please",
+    "Hello, I want to order flowers"
+  ];
+  for (const phrase of phrases) {
+    const reply = turn({
+      text: phrase,
+      firstReply: true,
+      now: new Date("2026-12-16T12:00:00.000Z"),
+      model: { action: "reply", available: false, productName: "", suggestions: ["Cruz"] }
+    });
+    assert.equal(reply.needsModel, false, phrase);
+    assert.equal(reply.order.stage, "ask-item", phrase);
+    assert.match(reply.text, /Hello, good afternoon/, phrase);
+    assert.match(reply.text, /What would you like to order\?/, phrase);
+    assert.match(reply.text, /Cruz \(QAR 340\)/, phrase);
+    assert.match(reply.text, /https:\/\/graftonflowersqatar\.com\//, phrase);
+    assert.doesNotMatch(reply.text, /unavailable/i, phrase);
+  }
+  const photo = turn({
+    text: "Do you have this one?",
+    hasImage: true,
+    model: { action: "reply", available: false, suggestions: ["Pearl"] }
+  });
+  assert.match(photo.text, /unavailable at the moment/);
+  assert.match(photo.text, /Pearl \(QAR 550\)/);
+  const namedMiss = turn({
+    text: "Is this arrangement available?",
+    hasImage: false,
+    model: { action: "reply", available: false, suggestions: ["Melia"] }
+  });
+  assert.match(namedMiss.text, /unavailable at the moment/);
+});
+
 test("arabic greeting stays in English and a bare model url is not copied through", () => {
   const arabic = turn({ text: "السلام عليكم" });
   assert.match(arabic.text, /Unfortunately, Arabic customer service is currently unavailable at the moment/);
