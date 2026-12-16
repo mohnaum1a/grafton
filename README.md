@@ -30,6 +30,8 @@ Set these in the host environment. Do not commit the password, staff passwords, 
 - `WHATSAPP_ACCESS_TOKEN` — WhatsApp Cloud API token used to send replies from phone number id `1441636122374099`. If unset, incoming messages still arrive and the inbox says sending is not configured.
 - `WEBHOOK_VERIFY_TOKEN` — Meta webhook verify token. If unset, the server reads `.webhook-verify-token`.
 - `DATA_DIR` — directory for chats, replies, assignments, labels, Bot/Human mode, and staff attribution. See below.
+- `OPENAI_API_KEY` — used only when a WhatsApp chat is in Bot mode. If empty, automatic replies stay quiet and the inbox and manual replies still work.
+- `OPENAI_MODEL` — optional. If empty, automatic replies use `gpt-6.1-terra`.
 
 ## Durable storage
 
@@ -54,6 +56,12 @@ Set `DATA_DIR=/var/data`. The app creates the three files inside that directory.
 
 - A signed-in person can assign a real WhatsApp chat to Ironman, Aquaman, Wolverine, or Hulk. The chat list shows that name. Clearing the choice stores Unassigned.
 - Starter labels are Product question, Order help, Payment, and Complaint. A signed-in person can add or remove those, and can add a short custom label. The chat list can be filtered by label.
-- Real WhatsApp chats have the same Bot/Human switch as the sample chats. A chat that has never been switched starts in Human mode, so a signed-in person can reply and send a manual payment link right away. Bot hides the composer until the chat is switched back to Human. Switching mode, including handing a chat back to Bot, does not send a WhatsApp message. There is no automatic bot yet.
+- Real WhatsApp chats have the same Bot/Human switch as the sample chats. A newly created chat starts in Bot mode, so the bot greets first. A chat already stored as Human stays Human. Customer service can switch to Human at any time to reply and send a payment link, then hand the chat back to Bot. Switching mode does not itself send a WhatsApp message. Bot hides the composer until the chat is Human.
+- Automatic replies run for a new customer message from the last 24 hours while the chat is in Bot mode. Human mode does not send an automatic reply. The server calls the OpenAI API directly. It does not use n8n, and it does not send from +974 6663 5344.
+- The bot greets by the time of day in Qatar and asks if the customer wants to order. If they say yes, it asks what they would like. If they ask what is available, it names a few arrangements and links to https://graftonflowersqatar.com/. Those catalog photos are webp, which WhatsApp image messages do not accept here, so the bot names them in text instead of sending photos.
+- When they choose an arrangement, the bot asks whether they want a gift card, then the recipient's mobile number and a delivery time today during business hours. It does not ask for a delivery date. "As soon as possible" gets the 90 minute standard, with a note that the team will try to be faster. After the details, it says a payment link is coming, that the link is active for 15 minutes, and that preparation starts once payment is done. It then switches that chat to Human. It never sends the payment link.
+- From 9:00 PM until 8:00 AM Qatar time the bot says the shop is closed, that an order can still be placed, and that delivery starts at 10 AM on the coming morning. It shares the website. At 8:00 AM the shop is open again. It does not send a follow-up at 7:30 AM.
+- If a Bot chat goes quiet for 60 minutes after the bot's last message, and it is not waiting for a payment link, the bot sends one nudge. A new customer message starts a new quiet stretch.
+- A complaint, refund, or custom request switches that chat to Human and the bot stops. If `OPENAI_API_KEY` is missing, no automatic reply is sent.
 
-Replies and payment links still go out from +974 3348 9933 (phone number id `1441636122374099`) through `POST /api/reply` when `WHATSAPP_ACCESS_TOKEN` is set.
+Replies and payment links still go out from +974 3348 9933 (phone number id `1441636122374099`) through `POST /api/reply` when `WHATSAPP_ACCESS_TOKEN` is set. The wording the bot follows is summarized in `docs/whatsapp-reply-style.md`.

@@ -20,13 +20,24 @@
 // WhatsApp chat stays in Human mode until someone switches it to Bot, so the
 // reply box is available immediately. Changing mode does not send a WhatsApp
 // message.
-// Do not commit the password, staff passwords, the access token, or the verify
-// token. /privacy, /data-deletion, /icon.png, and /webhook do not use a password.
+// A new WhatsApp chat starts in Bot mode and can get an automatic reply. A chat
+// already stored as Human stays Human until someone switches it. The reply is
+// drafted with the OpenAI API using OPENAI_API_KEY and model gpt-6.1-terra,
+// unless OPENAI_MODEL sets another model. If the key is missing, nothing is
+// sent automatically and manual replies still work. The bot does not send a
+// payment link. Complaints, refunds, and custom requests switch that chat to
+// Human. Free-form replies go out only within 24 hours of the customer's
+// message. One nudge can follow a quiet hour in Bot mode. This does not send
+// from +974 6663 5344, and it does not send a morning message at 7:30.
+// Do not commit the password, staff passwords, the access token, the verify
+// token, or the OpenAI key. /privacy, /data-deletion, /icon.png, and /webhook
+// do not use a password.
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const bot = require("./bot");
 
 const port = Number(process.argv[2] || process.env.PORT || 8765);
 const publicRoot = path.join(__dirname, "public");
@@ -72,6 +83,7 @@ function createServer(options = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   let stateQueue = Promise.resolve();
   let sessionQueue = Promise.resolve();
+  let catalogCache = null;
 
   function configuredInboxPassword() {
     if (Object.prototype.hasOwnProperty.call(options, "inboxPassword")) {
@@ -329,16 +341,36 @@ function createServer(options = {}) {
       });
       req.on("end", () => {
         if (rejected || res.headersSent) return;
+        const receivedAt = new Date().toISOString();
+        let parsed = null;
         try {
           const body = Buffer.concat(chunks).toString("utf8");
-          const line = JSON.stringify({ receivedAt: new Date().toISOString(), body }) + "\n";
+          try {
+            parsed = JSON.parse(body);
+          } catch (err) {
+            parsed = null;
+          }
+          const line = JSON.stringify({ receivedAt, body }) + "\n";
           fs.appendFileSync(eventsFile, line);
         } catch (err) {
           // Acknowledge either way. A disk error must not crash verification.
         }
-        if (res.headersSent) return;
-        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("EVENT_RECEIVED");
+        const task = parsed && typeof parsed === "object"
+          ? enqueueState(() => botOnInbound(parsed, receivedAt))
+          : Promise.resolve();
+        const acknowledge = () => {
+          if (res.headersSent) return;
+          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("EVENT_RECEIVED");
+        };
+        if (options.awaitBot === true) {
+          Promise.resolve(task).then(acknowledge, acknowledge);
+        } else {
+          Promise.resolve(task).catch(() => {
+            console.error("bot reply failed");
+          });
+          acknowledge();
+        }
       });
       req.on("error", () => {
         if (!res.headersSent) {
@@ -683,6 +715,424 @@ function createServer(options = {}) {
     fs.renameSync(tmp, sessionsFile);
   }
 
+  function configuredOpenAIKey() {
+    if (Object.prototype.hasOwnProperty.call(options, "openaiApiKey")) {
+      return String(options.openaiApiKey || "").trim();
+    }
+    return envValue("OPENAI_API_KEY");
+  }
+
+  function configuredModel() {
+    const raw = Object.prototype.hasOwnProperty.call(options, "openaiModel")
+      ? options.openaiModel
+      : envValue("OPENAI_MODEL");
+    return bot.validModel(typeof raw === "string" ? raw : "");
+  }
+
+  async function botOnInbound(body, receivedAt) {
+    const items = inboundMessages(body, receivedAt);
+    const groups = new Map();
+    for (const item of items) {
+      if (!groups.has(item.phone)) groups.set(item.phone, []);
+      groups.get(item.phone).push(item);
+    }
+    for (const [phone, batch] of groups) {
+      await replyIfBot(phone, batch);
+    }
+  }
+
+  function inboundMessages(body, receivedAt) {
+    const items = [];
+    if (!body || typeof body !== "object" || Array.isArray(body)) return items;
+    for (const value of valuesOf(body)) {
+      if (!Array.isArray(value.messages)) continue;
+      for (const msg of value.messages) {
+        const obj = asObject(msg);
+        if (!obj) continue;
+        const phone = phoneDigits(obj.from);
+        if (!phone || phone.endsWith("66635344")) continue;
+        const type = safeType(obj.type);
+        const image = type === "image" ? asObject(obj.image) : null;
+        const text = clip(messageText(obj), 2000);
+        const t = messageTime(obj, receivedAt);
+        items.push({
+          phone,
+          id: clip(obj.id, 200) || (phone + ":" + t + ":" + text.slice(0, 40)),
+          type,
+          text,
+          t,
+          imageId: image ? clip(image.id, 200) : "",
+          mimeType: image ? clip(image.mime_type, 80) : ""
+        });
+      }
+    }
+    return items;
+  }
+
+  function nowMs() {
+    if (typeof options.clock === "function") {
+      const value = Number(options.clock());
+      if (Number.isFinite(value)) return value;
+    }
+    return Date.now();
+  }
+
+  async function replyIfBot(phone, batch) {
+    const state = loadState();
+    if (state.unreadable || !state.chats) return;
+    if (state.chats[phone] && state.chats[phone].mode === "human") return;
+    const ids = batch.map((item) => item.id).filter(Boolean);
+    const seen = handledIds(state.chats[phone]);
+    if (ids.length && ids.every((id) => seen.has(id))) return;
+
+    const text = batch.map((item) => item.text).filter((item) => item && item !== "Message").join("\n");
+    const latest = batch[batch.length - 1] || {};
+    const hasImage = batch.some((item) => item.type === "image");
+    const messageAt = batch.reduce((max, item) => Math.max(max, item.t || 0), 0);
+    const transcript = transcriptFor(phone, state);
+    const input = {
+      text,
+      type: hasImage ? "image" : latest.type,
+      hasImage,
+      now: new Date(nowMs()),
+      firstReply: !transcript.some((item) => item.from === "agent"),
+      arabic: bot.hasArabic(text),
+      order: state.chats[phone] && state.chats[phone].order,
+      catalog: [],
+      model: undefined
+    };
+
+    if (bot.blockReason(text)) {
+      applyBotDecision(state, phone, bot.resolveTurn(input), ids);
+      return;
+    }
+    if (!bot.windowOpen(messageAt, nowMs())) {
+      const quiet = ensureChatState(state, phone);
+      quiet.lastCustomerAt = nowMs();
+      rememberHandled(quiet, ids);
+      saveState(state);
+      return;
+    }
+
+    let catalog = [];
+    try {
+      catalog = await loadCatalog();
+    } catch (err) {
+      catalog = [];
+    }
+    const catalogChat = currentBotChat(phone);
+    if (!catalogChat) return;
+    input.catalog = Array.isArray(catalog) ? catalog : [];
+    input.order = catalogChat.order;
+    let decision = bot.resolveTurn(input);
+    if (decision.needsModel) {
+      if (!configuredOpenAIKey()) return;
+      const image = await customerImage(batch);
+      input.imageMissing = hasImage && !image;
+      const imageChat = currentBotChat(phone);
+      if (!imageChat) return;
+      input.order = imageChat.order;
+      try {
+        input.model = await askModel(configuredOpenAIKey(), {
+          model: configuredModel(),
+          catalog: input.catalog,
+          transcript,
+          image,
+          imageMissing: input.imageMissing
+        });
+      } catch (err) {
+        input.model = null;
+      }
+      const modelChat = currentBotChat(phone);
+      if (!modelChat) return;
+      input.order = modelChat.order;
+      decision = bot.resolveTurn(input);
+    }
+    if (!currentBotChat(phone)) return;
+    if (decision.action === "ignore") {
+      const current = loadState();
+      rememberHandled(ensureChatState(current, phone), ids);
+      saveState(current);
+      return;
+    }
+    if (decision.action === "handover") {
+      applyBotDecision(loadState(), phone, decision, ids);
+      return;
+    }
+    if (decision.action !== "send" || !configuredOpenAIKey()) return;
+    if (!bot.isSafeBotText(decision.text)) {
+      applyBotDecision(loadState(), phone, {
+        action: "handover",
+        mode: "human",
+        label: "Payment",
+        note: "Bot paused before sending a reply that was not safe. A person needs to answer.",
+        order: decision.order
+      }, ids);
+      return;
+    }
+    const sent = await sendBotMessage(phone, decision.text);
+    if (!sent.ok) {
+      if (sent.blocked) {
+        applyBotDecision(loadState(), phone, {
+          action: "handover",
+          mode: "human",
+          label: "Payment",
+          note: "Bot paused before sending a reply that was not safe. A person needs to answer.",
+          order: decision.order
+        }, ids);
+      }
+      return;
+    }
+    const saved = loadState();
+    if (saved.unreadable || !saved.chats) return;
+    const chat = ensureChatState(saved, phone);
+    chat.order = decision.order;
+    chat.lastCustomerAt = nowMs();
+    chat.lastBotAt = nowMs();
+    chat.nudgeSent = false;
+    if (decision.mode === "human") chat.mode = "human";
+    if (decision.waitingPayment) chat.waitingPayment = true;
+    if (decision.label) addChatLabel(chat, decision.label);
+    if (decision.note) pushNote(chat, decision.note);
+    rememberHandled(chat, ids);
+    saveState(saved);
+  }
+
+  function currentBotChat(phone) {
+    const state = loadState();
+    if (state.unreadable || !state.chats) return null;
+    const chat = state.chats[phone];
+    if (chat && chat.mode === "human") return null;
+    return chat || { mode: "bot" };
+  }
+
+  function handledIds(chat) {
+    const list = chat && Array.isArray(chat.botHandled) ? chat.botHandled : [];
+    return new Set(list.filter((id) => typeof id === "string"));
+  }
+
+  function rememberHandled(chat, ids) {
+    const list = Array.isArray(chat.botHandled) ? chat.botHandled.filter((id) => typeof id === "string") : [];
+    for (const id of ids) {
+      if (id && list.indexOf(id) === -1) list.push(id);
+    }
+    chat.botHandled = list.slice(-80);
+  }
+
+  function addChatLabel(chat, label) {
+    const clean = cleanLabel(label);
+    if (!clean || chat.labels.indexOf(clean) !== -1) return;
+    if (chat.labels.length >= MAX_LABELS) return;
+    chat.labels.push(clean);
+  }
+
+  function applyBotDecision(state, phone, decision, ids) {
+    if (!state || state.unreadable || !state.chats) return;
+    const chat = ensureChatState(state, phone);
+    chat.lastCustomerAt = nowMs();
+    chat.nudgeSent = false;
+    if (decision && decision.order) chat.order = decision.order;
+    if (decision && (decision.action === "handover" || decision.mode === "human")) chat.mode = "human";
+    if (decision && decision.waitingPayment) chat.waitingPayment = true;
+    if (decision && decision.label) addChatLabel(chat, decision.label);
+    if (decision && decision.note) pushNote(chat, decision.note);
+    rememberHandled(chat, ids);
+    saveState(state);
+  }
+
+  async function considerNudges() {
+    await enqueueState(async () => {
+      const state = loadState();
+      if (state.unreadable || !state.chats) return;
+      const now = nowMs();
+      const delay = Number.isFinite(Number(options.nudgeDelayMs)) ? Number(options.nudgeDelayMs) : bot.NUDGE_DELAY_MS;
+      for (const phone of Object.keys(state.chats)) {
+        const chat = state.chats[phone];
+        if (!bot.shouldNudge(chat, now, delay)) continue;
+        if (String(phone).endsWith("66635344")) continue;
+        const text = bot.nudgeText();
+        if (!bot.isSafeBotText(text)) continue;
+        const sent = await sendBotMessage(phone, text);
+        if (!sent.ok) continue;
+        chat.nudgeSent = true;
+        chat.nudgedAt = now;
+        saveState(state);
+        return;
+      }
+    });
+  }
+
+  function transcriptFor(phone, state) {
+    try {
+      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
+      const chat = chats.find((item) => item.id === "wa:" + phone);
+      if (!chat) return [];
+      return chat.messages.slice(-12).map((item) => ({ from: item.from, text: item.text }));
+    } catch (err) {
+      return [];
+    }
+  }
+
+  async function loadCatalog() {
+    if (Array.isArray(options.catalog)) return options.catalog;
+    if (catalogCache && Date.now() - catalogCache.at < catalogCache.ttl) return catalogCache.products;
+    let html = "";
+    if (typeof options.catalogRequest === "function") {
+      html = await options.catalogRequest();
+    } else if (options.allowCatalogNetwork === false) {
+      return catalogCache ? catalogCache.products : [];
+    } else {
+      html = await fetchShopHtml();
+    }
+    const products = bot.parseCatalog(typeof html === "string" ? html : "");
+    catalogCache = { at: Date.now(), ttl: products.length ? 10 * 60 * 1000 : 60 * 1000, products };
+    return products;
+  }
+
+  async function customerImage(batch) {
+    const item = batch.find((entry) => entry.type === "image" && entry.imageId);
+    if (!item) return null;
+    const token = configuredAccessToken();
+    if (!token) return null;
+    try {
+      if (typeof options.mediaRequest === "function") {
+        const media = await options.mediaRequest({ mediaId: item.imageId, token });
+        if (!media || typeof media.base64 !== "string" || !media.base64) return null;
+        return {
+          mimeType: clip(media.mimeType || item.mimeType, 80) || "image/jpeg",
+          base64: media.base64.slice(0, 1800000)
+        };
+      }
+      if (options.allowGraphNetwork === false) return null;
+      const meta = await getJson("https://graph.facebook.com/" + WHATSAPP_GRAPH_VERSION + "/" + encodeURIComponent(item.imageId), token);
+      const remote = meta && meta.body && typeof meta.body.url === "string" ? meta.body.url : "";
+      if (!remote || !allowedMediaUrl(remote)) return null;
+      const file = await getBytes(remote, token, 1200000);
+      if (!file || !file.length) return null;
+      return { mimeType: clip(item.mimeType || (meta.body && meta.body.mime_type), 80) || "image/jpeg", base64: file.toString("base64") };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function askModel(key, request) {
+    const payload = bot.buildModelRequest(request);
+    if (key && JSON.stringify(payload).indexOf(key) !== -1) return null;
+    const result = await deliverOpenAI(key, payload);
+    if (!result || typeof result.status !== "number" || result.status < 200 || result.status >= 300) return null;
+    return bot.parseModelContent(bot.completionText(result.body));
+  }
+
+  function deliverOpenAI(token, payload) {
+    if (typeof options.openaiRequest === "function") {
+      return Promise.resolve().then(() => options.openaiRequest({
+        url: "https://api.openai.com/v1/chat/completions",
+        token,
+        payload
+      }));
+    }
+    if (options.allowOpenAINetwork === false) return Promise.reject(new Error("openai network disabled"));
+    return postJson("https://api.openai.com/v1/chat/completions", {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json"
+    }, payload, 20000);
+  }
+
+  function migrateExistingChats() {
+    const marker = path.join(dataDir, "mode-default.json");
+    try {
+      if (fs.existsSync(marker)) return;
+    } catch (err) {
+      return;
+    }
+    const state = loadState();
+    if (state.unreadable) return;
+    let changed = false;
+    for (const phone of phonesFromEvents()) {
+      const current = state.chats[phone];
+      if (current && (current.mode === "human" || current.mode === "bot")) continue;
+      const chat = ensureChatState(state, phone);
+      chat.mode = "human";
+      changed = true;
+    }
+    if (changed) saveState(state);
+    try {
+      fs.writeFileSync(marker, JSON.stringify({ keptHuman: true }));
+    } catch (err) {
+      // A missing marker only retries the same preservation. It does not delete chats.
+    }
+  }
+
+  function phonesFromEvents() {
+    const phones = new Set();
+    let raw = "";
+    try {
+      const stat = fs.statSync(eventsFile);
+      if (!stat.isFile() || stat.size <= 0) return phones;
+      const fd = fs.openSync(eventsFile, "r");
+      try {
+        const length = Math.min(stat.size, 32 * 1024 * 1024);
+        const buf = Buffer.alloc(length);
+        fs.readSync(fd, buf, 0, length, 0);
+        raw = buf.toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      return phones;
+    }
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      for (const value of valuesOf(parsed.body)) {
+        if (!Array.isArray(value.messages)) continue;
+        for (const msg of value.messages) {
+          const item = asObject(msg);
+          const phone = phoneDigits(item && item.from);
+          if (phone) phones.add(phone);
+        }
+      }
+    }
+    return phones;
+  }
+
+  async function sendBotMessage(phone, text) {
+    if (String(phone).endsWith("66635344")) return { ok: false, blocked: true };
+    if (!bot.isSafeBotText(text)) return { ok: false, blocked: true };
+    const token = configuredAccessToken();
+    if (!token) return { ok: false, reason: "sending_not_configured" };
+    const delivered = await deliverWhatsApp(token, {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: "+" + phone,
+      type: "text",
+      text: { preview_url: false, body: text }
+    });
+    if (!acceptedWhatsApp(delivered)) return { ok: false, reason: "send_failed" };
+    try {
+      fs.appendFileSync(repliesFile, JSON.stringify({
+        sentAt: new Date().toISOString(),
+        phone,
+        text,
+        link: false,
+        staffId: "bot",
+        staffName: "Bot"
+      }) + "\n");
+    } catch (err) {
+      return { ok: true, stored: false };
+    }
+    return { ok: true };
+  }
+
+  migrateExistingChats();
+  const nudgeTimer = setInterval(() => {
+    considerNudges().catch(() => {});
+  }, 60 * 1000);
+  if (typeof nudgeTimer.unref === "function") nudgeTimer.unref();
+  server.on("close", () => clearInterval(nudgeTimer));
+  if (typeof options.attachNudges === "function") options.attachNudges(() => considerNudges());
+
   return server;
 }
 
@@ -856,7 +1306,7 @@ function labelCatalog(state) {
 function ensureChatState(state, phone) {
   const current = state.chats[phone];
   const chat = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-  chat.mode = chat.mode === "bot" ? "bot" : "human";
+  if (chat.mode !== "human" && chat.mode !== "bot") chat.mode = "bot";
   chat.assignee = typeof chat.assignee === "string" ? chat.assignee : "";
   const labels = [];
   if (Array.isArray(chat.labels)) {
@@ -992,7 +1442,7 @@ function parseReplyLine(line) {
   };
   const staffId = clip(obj.staffId, 32);
   const staffName = clip(obj.staffName, 40);
-  if (/^(owner|staff[1-4])$/.test(staffId)) result.staffId = staffId;
+  if (/^(owner|staff[1-4]|bot)$/.test(staffId)) result.staffId = staffId;
   if (staffName) result.staffName = staffName;
   return result;
 }
@@ -1012,7 +1462,7 @@ function applyChatState(chat, phone, state, staff) {
       if (clean && labels.indexOf(clean) === -1) labels.push(clean);
     }
   }
-  chat.mode = record.mode === "bot" ? "bot" : "human";
+  chat.mode = record.mode === "human" ? "human" : "bot";
   chat.assignee = assignee;
   chat.assigneeName = found ? found.name : "";
   chat.labels = labels;
@@ -1208,6 +1658,154 @@ function acceptedWhatsApp(result) {
   if (!Array.isArray(body.messages) || !body.messages.length) return false;
   const id = body.messages[0] && body.messages[0].id;
   return typeof id === "string" && id.length > 0 && id.length <= 500;
+}
+
+function allowedMediaUrl(urlString) {
+  let target;
+  try {
+    target = new URL(urlString);
+  } catch (err) {
+    return false;
+  }
+  if (target.protocol !== "https:") return false;
+  const host = target.hostname.toLowerCase();
+  return host === "lookaside.fbsbx.com" || host.endsWith(".fbsbx.com") || host.endsWith(".whatsapp.net");
+}
+
+function fetchShopHtml() {
+  return requestBuffer("GET", "https://graftonflowersqatar.com/en", {
+    headers: { Accept: "text/html" },
+    timeout: 8000,
+    maxBytes: 2 * 1024 * 1024,
+    allowHosts: ["graftonflowersqatar.com", "www.graftonflowersqatar.com"]
+  }).then((result) => {
+    if (!result || result.status < 200 || result.status >= 300) return "";
+    return result.body.toString("utf8");
+  });
+}
+
+function getJson(urlString, token) {
+  return requestBuffer("GET", urlString, {
+    headers: { Authorization: "Bearer " + token },
+    timeout: 10000,
+    maxBytes: MAX_BODY,
+    allowHosts: ["graph.facebook.com"]
+  }).then((result) => {
+    if (!result || result.status < 200 || result.status >= 300) return null;
+    try {
+      return { status: result.status, body: JSON.parse(result.body.toString("utf8")) };
+    } catch (err) {
+      return null;
+    }
+  });
+}
+
+function getBytes(urlString, token, maxBytes) {
+  if (!allowedMediaUrl(urlString)) return Promise.resolve(null);
+  let host = "";
+  try {
+    host = new URL(urlString).hostname.toLowerCase();
+  } catch (err) {
+    return Promise.resolve(null);
+  }
+  return requestBuffer("GET", urlString, {
+    headers: { Authorization: "Bearer " + token },
+    timeout: 10000,
+    maxBytes,
+    allowHosts: [host]
+  }).then((result) => {
+    if (!result || result.status < 200 || result.status >= 300) return null;
+    return result.body;
+  });
+}
+
+function postJson(urlString, headers, payload, timeout) {
+  return requestBuffer("POST", urlString, {
+    headers,
+    body: JSON.stringify(payload),
+    timeout,
+    maxBytes: MAX_BODY,
+    allowHosts: ["api.openai.com"]
+  }).then((result) => {
+    if (!result) return { status: 0, body: null };
+    let parsed = null;
+    try {
+      parsed = JSON.parse(result.body.toString("utf8"));
+    } catch (err) {
+      parsed = null;
+    }
+    return { status: result.status, body: parsed };
+  });
+}
+
+function requestBuffer(method, urlString, settings) {
+  const options = settings || {};
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(urlString);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (target.protocol !== "https:" && target.protocol !== "http:") {
+      reject(new Error("bad url"));
+      return;
+    }
+    const host = target.hostname.toLowerCase();
+    if (Array.isArray(options.allowHosts) && options.allowHosts.indexOf(host) === -1) {
+      reject(new Error("host not allowed"));
+      return;
+    }
+    const lib = target.protocol === "http:" ? http : https;
+    const body = options.body == null ? null : Buffer.from(options.body);
+    const headers = Object.assign({}, options.headers || {});
+    if (body) headers["Content-Length"] = body.length;
+    const req = lib.request({
+      method,
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "http:" ? 80 : 443),
+      path: target.pathname + target.search,
+      headers,
+      timeout: options.timeout || 15000
+    }, (res) => {
+      const location = res.headers.location;
+      if (method === "GET" && res.statusCode >= 300 && res.statusCode < 400 && location && (options.redirects || 0) < 3) {
+        res.resume();
+        let next;
+        try {
+          next = new URL(location, target).toString();
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        requestBuffer(method, next, Object.assign({}, options, { redirects: (options.redirects || 0) + 1 })).then(resolve, reject);
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      let tooBig = false;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > (options.maxBytes || MAX_BODY)) {
+          tooBig = true;
+          res.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        if (tooBig) resolve(null);
+        else resolve({ status: res.statusCode, body: Buffer.concat(chunks) });
+      });
+      res.on("error", () => resolve(null));
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
 }
 
 function postWhatsApp(urlString, token, payload, allowNetwork) {

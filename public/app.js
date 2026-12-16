@@ -54,7 +54,7 @@
   function push(c, from, text, extra) { c.messages.push(Object.assign({ from, text, t: Date.now() }, extra || {})); }
 
   function modeOf(c) {
-    if (c && c.source === "whatsapp") return c.mode === "bot" ? "bot" : "human";
+    if (c && c.source === "whatsapp") return c.mode === "human" ? "human" : "bot";
     return c && c.mode === "human" ? "human" : "bot";
   }
 
@@ -162,10 +162,10 @@
       '<div class="phone">' + esc(c.phone) + via + "</div></div>" + modeControls(human) + "</div>";
     html += metaHtml(c);
     if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as ' + esc(me && me.name ? me.name : "a human") + ".</div>";
-    else html += '<div class="alert info">The bot is set for this chat. Switch to Human to reply. Handing a chat back to Bot does not send a WhatsApp message.</div>';
+    else html += '<div class="alert info">The bot is set for this chat. It can reply to a new customer message. It does not send a payment link. Switch to Human to reply or to send the payment link yourself. Handing a chat back to Bot does not send a WhatsApp message.</div>';
     html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + "</div>";
     if (!human) {
-      html += '<div class="locked">🤖 The bot is handling this chat. Switch to <b>Human</b> to reply or send a payment link.</div>';
+      html += '<div class="locked">🤖 The bot is handling this chat. It does not send a payment link. Switch to <b>Human</b> to reply or send a payment link.</div>';
     } else {
       if (!sendingConfigured) html += '<div class="locked">Sending is not configured.</div>';
       html += composerHtml({ enabled: sendingConfigured, replyError: true });
