@@ -370,8 +370,8 @@ test("a closed-hours pick goes to the gift card once, then payment for 11 am tom
   const hello = turn({ text: "Hi, can I order flowers for tomorrow?", now, firstReply: true, catalog });
   assert.equal(hello.needsModel, false);
   assert.equal(hello.order.stage, "ask-item");
-  assert.match(hello.text, /closed at the moment/);
-  assert.match(hello.text, /10 AM tomorrow/);
+  assert.match(hello.text, /closed for tonight/);
+  assert.match(hello.text, /10 AM/);
   assert.doesNotMatch(hello.text, /gift card/);
 
   const picked = turn({ text: "Savannah please", order: hello.order, now, firstReply: false, catalog });
@@ -493,6 +493,68 @@ test("the payment message stays after the 90 minute line", () => {
   assert.match(prompt, /Would you like a gift card message with it/);
   assert.match(prompt, /around 6 pm today/);
   assert.match(prompt, /Pearl is QAR 550/);
+});
+
+test("closed hours are said once, then a pick goes to the gift card", () => {
+  const now = new Date("2026-12-16T18:50:00.000Z");
+  const catalog = CATALOG.concat([{
+    name: "Melia",
+    url: "https://graftonflowersqatar.com/en/product/melia",
+    image: "https://graftonflowersqatar.com/api/media/melia/640.webp",
+    priceQar: 350
+  }]);
+  const hello = turn({ text: "Hi", now, firstReply: true, catalog });
+  assert.match(hello.text, /closed at the moment/);
+  assert.match(hello.text, /10 AM tomorrow/);
+  assert.equal(hello.order.closedWindow, "2026-12-16");
+
+  const today = turn({ text: "I want to order flowers today", order: hello.order, now, firstReply: false, catalog });
+  assert.match(today.text, /What would you like to order\?/);
+  assert.doesNotMatch(today.text, /closed|10 AM/i);
+
+  const photos = turn({ text: "Show me photos", order: hello.order, now, firstReply: false, catalog });
+  assert.match(photos.text, /photos/);
+  assert.match(photos.text, /https:\/\/graftonflowersqatar\.com\//);
+  assert.doesNotMatch(photos.text, /closed|10 AM/i);
+  const repeated = bot.validateWording([
+    "You can see photos at https://graftonflowersqatar.com/. We're closed at the moment, so delivery starts at 10 AM tomorrow."
+  ], { template: photos.text, catalog, now });
+  assert.equal(repeated.ok, false);
+  assert.equal(repeated.reason, "validation_step");
+  const brief = JSON.stringify(bot.buildWordingRequest({ template: photos.text, now, catalog, transcript: [] }));
+  assert.match(brief, /Do not say we are closed/);
+  assert.match(brief, /Answer the customer's question first/);
+
+  const tonight = turn({ text: "Can it come tonight?", order: hello.order, now, firstReply: false, catalog });
+  assert.match(tonight.text, /can't deliver tonight/);
+  assert.match(tonight.text, /closed/);
+  assert.match(tonight.text, /10 AM tomorrow/);
+
+  for (const phrase of ["I want melia", "I'd like melia", "melia please", "melia"]) {
+    const pick = turn({ text: phrase, order: hello.order, now, firstReply: false, catalog });
+    assert.equal(pick.order.stage, "gift-ask", phrase);
+    assert.match(pick.text, /gift card/i, phrase);
+    assert.doesNotMatch(pick.text, /Would you like to order it\?/, phrase);
+  }
+
+  const waiting = turn({
+    text: "Ok",
+    order: { productName: "Melia", priceQar: 350, giftCard: "", stage: "details", closedWindow: hello.order.closedWindow },
+    now,
+    firstReply: false,
+    catalog
+  });
+  assert.equal(waiting.text, "Thanks, I'll wait for those details.");
+  assert.doesNotMatch(waiting.text, /recipient's mobile number/);
+  const accepted = bot.validateWording(["Thanks, I'll wait for those details."], { template: waiting.text, catalog, now });
+  assert.equal(accepted.ok, true, accepted.reason);
+
+  const firstToday = turn({ text: "I want to order flowers today", now, firstReply: true, catalog });
+  assert.match(firstToday.text, /closed for tonight/);
+  assert.match(firstToday.text, /tomorrow from 10 AM/);
+  assert.match(firstToday.text, /What would you like to order\?/);
+  const later = turn({ text: "Show me photos", order: firstToday.order, now, firstReply: false, catalog });
+  assert.doesNotMatch(later.text, /closed|10 AM/i);
 });
 
 test("the shop is closed from 9 PM until 8 AM Qatar time", () => {

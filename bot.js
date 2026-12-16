@@ -46,7 +46,8 @@ function emptyOrder() {
     recipient: "",
     deliveryTime: "",
     stage: "",
-    waitingPayment: false
+    waitingPayment: false,
+    closedWindow: ""
   };
 }
 
@@ -70,7 +71,8 @@ function normalizeOrder(raw) {
     recipient: digitsOnly(src.recipient),
     deliveryTime: clipText(src.deliveryTime, 40),
     stage: knownStage(src.stage),
-    waitingPayment: src.waitingPayment === true
+    waitingPayment: src.waitingPayment === true,
+    closedWindow: /^\d{4}-\d{2}-\d{2}$/.test(src.closedWindow) ? src.closedWindow : ""
   };
 }
 
@@ -218,6 +220,22 @@ function afterClose(date) {
 
 function comingDelivery(date) {
   return qatarHour(date) >= 21 ? "10 AM tomorrow" : "10 AM this morning";
+}
+
+function closedWindowKey(date) {
+  if (!afterClose(date)) return "";
+  const shifted = new Date(date.getTime() + 3 * 60 * 60 * 1000);
+  let day = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
+  if (shifted.getUTCHours() < 8) day -= 24 * 60 * 60 * 1000;
+  const stamp = new Date(day);
+  const month = String(stamp.getUTCMonth() + 1).padStart(2, "0");
+  const dateNum = String(stamp.getUTCDate()).padStart(2, "0");
+  return stamp.getUTCFullYear() + "-" + month + "-" + dateNum;
+}
+
+function toldClosed(order, now) {
+  const key = closedWindowKey(now);
+  return Boolean(key && order && order.closedWindow === key);
 }
 
 function openerIndex(date) {
@@ -490,14 +508,24 @@ function sampleArrangements(catalog) {
   return picked;
 }
 
-function orderIntentBody(catalog, now) {
+function orderIntentBody(catalog, now, order) {
   const lines = ["What would you like to order?"];
   const samples = sampleArrangements(catalog);
   if (samples.length) lines.push("These are available: " + samples.map(formatProduct).join(", ") + ".");
   lines.push("There are a lot more arrangements on the website.");
   lines.push(WEBSITE_URL);
-  if (afterClose(now)) return closedLine(now) + "\n" + lines.join("\n");
+  if (afterClose(now) && !toldClosed(order, now)) {
+    return "We're closed for tonight, but I can take your order now for delivery tomorrow from 10 AM.\n" + lines.join("\n");
+  }
   return lines.join("\n");
+}
+
+function photoText() {
+  return "You can see the photos on " + WEBSITE_URL + ".";
+}
+
+function tonightText() {
+  return "Sorry, we can't deliver tonight as we're closed. Delivery starts from 10 AM tomorrow.";
 }
 
 function browseText(products) {
@@ -553,7 +581,7 @@ function isBareProductPick(text, catalog) {
   const named = findNamedProducts(text, catalog);
   if (named.length !== 1) return false;
   const value = String(text || "").replace(/\s+/g, " ").trim();
-  if (/\b(?:i(?:'ll| will) have|i(?:'d| would) like|let'?s go with|that one|this one)\b/i.test(value)) return true;
+  if (/\b(?:i(?:'ll| will) have|i(?:'d| would) like|i want|let'?s go with|that one|this one)\b/i.test(value)) return true;
   const rest = value
     .replace(new RegExp("\\b" + escapeRegExp(named[0].name) + "\\b", "ig"), " ")
     .replace(/\b(?:please|thanks|thank you|ok|okay|yes|yeah|the|a)\b/gi, " ")
@@ -568,7 +596,7 @@ function wantsGeneralOrder(text) {
   if (!value || value.length > 180) return false;
   const stripped = value
     .replace(/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day))[,!.\s]+/i, "")
-    .replace(/\s+for\s+(?:tomorrow|today|tonight)\b/ig, "");
+    .replace(/\s+(?:for\s+)?(?:tomorrow|today|tonight)\b/ig, "");
   return /^(?:i want to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|i(?:'d| would) like to order(?:\s+(?:some\s+)?(?:flowers?|a bouquet))?|can i order(?:\s+(?:some\s+)?flowers?)?|i want to send(?:\s+(?:some\s+)?flowers?)?|i(?:'d| would) like to send(?:\s+(?:some\s+)?flowers?)?|order please|please order)[.!?\s]*$/i.test(stripped);
 }
 
@@ -582,6 +610,18 @@ function refersToSpecificArrangement(text, catalog) {
 
 function wantsToBrowse(text) {
   return /\b(?:what (?:do )?you have|can i see|show me what|see what you have|what(?:'s| is) available|what can i (?:order|get)|catalogue|catalog)\b/i.test(String(text || ""));
+}
+
+function wantsPhotos(text) {
+  return /\b(?:photos?|pictures?|pics|images?)\b/i.test(String(text || ""));
+}
+
+function asksTiming(text) {
+  return /\b(?:tonight|how soon|how long|what time|when\b|right now|can (?:it|they|this) come|deliver tonight|come tonight)\b/i.test(String(text || ""));
+}
+
+function isShortAck(text) {
+  return /^(?:ok|okay|okey|k|sure|alright|all right|one sec|one second|one moment|hold on|got it|cool|thanks|thank you|thank u)[.!\s]*$/i.test(String(text || "").trim());
 }
 
 function wantsThis(text) {
@@ -635,6 +675,8 @@ function rememberLogistics(order, text) {
 }
 
 function sendDecision(order, text, mode, label, note) {
+  if (order && order._window && /closed|10\s*AM/i.test(String(text))) order.closedWindow = order._window;
+  if (order) delete order._window;
   return {
     needsModel: false,
     action: "send",
@@ -648,6 +690,7 @@ function sendDecision(order, text, mode, label, note) {
 }
 
 function handoverDecision(order, reason) {
+  if (order) delete order._window;
   const notes = {
     complaint: "Complaint handed to the team. Bot paused.",
     refund: "Refund request handed to the team. Bot paused.",
@@ -711,6 +754,7 @@ function resolveTurn(input) {
     arabic: input.arabic === true || hasArabic(text)
   };
   const order = normalizeOrder(input.order);
+  order._window = closedWindowKey(tone.now);
   const catalog = Array.isArray(input.catalog) ? input.catalog : [];
   const reason = blockReason(text);
   if (reason) return handoverDecision(order, reason);
@@ -765,12 +809,25 @@ function resolveTurn(input) {
 
   if (order.stage === "details" || (order.productName && order.giftCard !== null)) {
     order.stage = "details";
+    if (isShortAck(text) && !detailsComplete(order)) {
+      return sendDecision(order, "Thanks, I'll wait for those details.");
+    }
     const remembered = rememberLogistics(order, text);
     if (order.giftCard === null) {
       const card = giftCardFromMessage(text, order);
       if (card) order.giftCard = card;
     }
     return logisticsReply(order, tone, remembered.asap);
+  }
+
+  if (asksTiming(text) && !input.hasImage && afterClose(tone.now)) {
+    return sendDecision(order, withTone(tonightText(), tone));
+  }
+
+  if (wantsPhotos(text) && !input.hasImage) {
+    const body = toldClosed(order, tone.now) ? photoText() : closedLine(tone.now) + "\n" + photoText();
+    order.stage = order.stage || "browsing";
+    return sendDecision(order, withTone(body, tone));
   }
 
   if (wantsToBrowse(text) && !input.hasImage && !isPriceQuestion(text)) {
@@ -818,7 +875,7 @@ function resolveTurn(input) {
 
   if (!order.productName && !input.hasImage && wantsGeneralOrder(text)) {
     order.stage = "ask-item";
-    return sendDecision(order, withTone(orderIntentBody(catalog, tone.now), tone));
+    return sendDecision(order, withTone(orderIntentBody(catalog, tone.now, order), tone));
   }
   if (!order.productName && isYes(text) && !input.hasImage) {
     order.stage = "ask-item";
@@ -831,7 +888,10 @@ function resolveTurn(input) {
   if (input.type === "location" || /^Location\b/.test(text)) {
     return sendDecision(order, withTone("Yes, we can deliver to this location.\n" + WEBSITE_LINE, tone));
   }
-  if (input.model === undefined) return { needsModel: true, action: "model", order, text: "", mode: "bot", label: "", note: "", reason: "" };
+  if (input.model === undefined) {
+    delete order._window;
+    return { needsModel: true, action: "model", order, text: "", mode: "bot", label: "", note: "", reason: "" };
+  }
 
   const applied = applyModelResult(input.model, catalog);
   if (applied.action === "handover") return handoverDecision(order, applied.reason);
@@ -845,7 +905,7 @@ function resolveTurn(input) {
   if (applied.action === "unavailable") {
     if (!input.hasImage && !refersToSpecificArrangement(text, catalog)) {
       order.stage = "ask-item";
-      return sendDecision(order, withTone(orderIntentBody(catalog, tone.now), tone));
+      return sendDecision(order, withTone(orderIntentBody(catalog, tone.now, order), tone));
     }
     order.stage = "browsing";
     return sendDecision(order, withTone(unavailableText(applied.suggestions), tone));
@@ -992,12 +1052,14 @@ const WORDING_PROMPT = [
   "Usually one or two short messages. A third message is only for listing arrangements.",
   "Do not put an exclamation mark after every greeting. Do not open every message with Okay, great.",
   "Do not write Kindly with a comma after it. Do not say during business hours. Do not say We can process the order for you.",
+  "Answer the customer's question first. Photos, delivery areas, and prices come before the next step. Then gently steer forward.",
   "Acknowledge what the customer just said, then move one step forward. If a gift card names someone, you can use that name, and a nice card can be called a lovely message. Confirm their delivery time in plain words, such as around 6 pm today.",
-  "Do not repeat a question already asked in the recent Grafton messages. If a detail is already answered, do not ask for it again.",
+  "Do not repeat a question already asked in the recent Grafton messages. If they only say ok, sure, or one sec, wait for the details instead of asking the question again word for word.",
+  "If a detail is already answered, do not ask for it again.",
   "Do not ask for a delivery date. Do not ask for a detail this step does not need.",
   "Use only catalog names and their exact QAR prices. The examples below show the voice, not prices. Use only https://graftonflowersqatar.com/ and the Instagram page if the step mentions them.",
   "Never write a payment link, checkout URL, discount, coupon, or sold-out claim. There is no physical shop.",
-  "From 9 PM until 8 AM Qatar time the shop is closed and delivery starts at 10 AM on the coming morning. Do not promise delivery tonight while closed.",
+  "From 9 PM until 8 AM Qatar time the shop is closed and delivery starts at 10 AM on the coming morning. Say that only when this reply's required meaning includes it. If they were already told, do not repeat that we are closed. Do not promise delivery tonight while closed.",
   "Examples:",
   FEW_SHOTS,
   "Return JSON only: {\"messages\":[\"short line\",\"optional second\"]}. One to three short messages."
@@ -1041,17 +1103,24 @@ function buildWordingRequest(input) {
   });
   const facts = catalog.map((product) => formatProduct(product) + " " + (product.url || "")).join("\n");
   const closed = afterClose(now);
+  const template = String(input.template || "");
+  const repeatClosed = /closed|10\s*AM/i.test(template);
+  const hours = closed
+    ? (repeatClosed
+      ? "Shop is closed. Mention it only as the required meaning says."
+      : "The customer was already told the shop is closed. Do not say we are closed. Do not mention 10 AM. Answer their question directly.")
+    : "Shop is open. Coming delivery: today.";
   return {
     model: validModel(input.model),
     response_format: { type: "json_object" },
     messages: [
       {
         role: "system",
-        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". Shop is " + (closed ? "closed" : "open") + ". Coming delivery: " + (closed ? comingDelivery(now) : "today") + ".\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
+        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". " + hours + "\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
       },
       {
         role: "user",
-        content: (lines.join("\n") || "Customer: (empty)") + "\n\nRecent Grafton messages are above. Do not repeat them.\nRequired meaning, in your own words:\n" + String(input.template || "") + "\n\nReturn JSON only."
+        content: (lines.join("\n") || "Customer: (empty)") + "\n\nRecent Grafton messages are above. Do not repeat them.\nAnswer the question first, then the next step.\nRequired meaning, in your own words:\n" + template + "\n\nReturn JSON only."
       }
     ]
   };
@@ -1073,6 +1142,8 @@ function wordingStep(template) {
   if (/physical store/i.test(text)) return "shop";
   if (/type your message/i.test(text)) return "voice";
   if (/just been some time/i.test(text)) return "nudge";
+  if (/wait for those details|I'll wait/i.test(text)) return "wait";
+  if (/\bphotos?\b/i.test(text) && /graftonflowersqatar\.com/i.test(text)) return "photos";
   if (/would you like to order it/i.test(text)) return "quote";
   if (/What would you like to order\?/i.test(text)) return "ask-order";
   if (/90 minutes/i.test(text)) return "asap";
@@ -1098,6 +1169,8 @@ function conveysStep(template, body) {
     shop: /store|delivery/i,
     voice: /type/i,
     nudge: /time|website|graftonflowersqatar\.com/i,
+    wait: /wait|details/i,
+    photos: /photo|picture|image/i,
     logistics: /mobile|number|time/i,
     which: /which/i,
     "resend-photo": /photo|name/i,
@@ -1106,6 +1179,7 @@ function conveysStep(template, body) {
   };
   const extra = [];
   if (/10 AM/i.test(template) && (step === "closed" || step === "payment" || step === "logistics")) extra.push(/10\s*AM/i);
+  if (/\bclosed\b/i.test(template) && step !== "payment") extra.push(/\bclosed\b/i);
   if (step === "payment") {
     const clock = String(template).match(/\bat\s+(\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?)\b/i);
     if (clock) extra.push(new RegExp(clock[1].replace(/\s+/g, "\\s*").replace(/\./g, "\\."), "i"));
@@ -1187,6 +1261,8 @@ function validateWording(messages, spec) {
     if (/\b(?:discount|coupon|%\s*off|promo code|sold-?out)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
     if (/\bduring business hours\b/i.test(text) || /\bkindly\s*,/i.test(text) || /\bwe can process the order\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
     if (/\bunavailable\b/i.test(text) && !/\bunavailable\b/i.test(template)) return { ok: false, reason: "validation_step" };
+    if (/\b(?:we(?:'re| are) closed|closed (?:at the moment|for)|as we(?:'re| are) closed)\b/i.test(text) && !/\bclosed\b/i.test(template)) return { ok: false, reason: "validation_step" };
+    if (/\b10\s*AM\b/i.test(text) && !/\b10\s*AM\b/i.test(template)) return { ok: false, reason: "validation_step" };
     if (/\b(?:we have a (?:physical )?store|visit our shop|our shop is at)\b/i.test(text)) return { ok: false, reason: "validation_forbidden" };
     if (unknownArrangement(text, catalog, allowed)) return { ok: false, reason: "validation_name" };
     if (!pricesMatch(text, catalog)) return { ok: false, reason: "validation_price" };
