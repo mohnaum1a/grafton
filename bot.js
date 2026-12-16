@@ -424,15 +424,38 @@ function priceQuoteText(order) {
   return cost + " Would you like to order it?";
 }
 
+function clockPhrase(value) {
+  const match = String(value || "").match(/\b(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+  if (!match) return "";
+  return match[1] + (match[2] ? ":" + match[2] : "") + " " + match[3].replace(/\./g, "").toLowerCase();
+}
+
+function deliveryMinutes(value) {
+  const phrase = clockPhrase(value);
+  const match = phrase.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/);
+  if (!match) return null;
+  let hour = Number(match[1]);
+  const minute = match[2] ? Number(match[2]) : 0;
+  if (hour < 1 || hour > 12) return null;
+  if (match[3] === "pm" && hour < 12) hour += 12;
+  if (match[3] === "am" && hour === 12) hour = 0;
+  return hour * 60 + minute;
+}
+
+function closedDeliverySentence(order, now) {
+  const day = qatarHour(now) >= 21 ? "tomorrow" : "this morning";
+  const minutes = deliveryMinutes(order && order.deliveryTime);
+  if (minutes != null && minutes >= 10 * 60) {
+    return "We'll deliver it " + day + " at " + clockPhrase(order.deliveryTime) + ".";
+  }
+  return "Delivery starts from " + comingDelivery(now) + ".";
+}
+
 function paymentSoonText(order, now) {
   const lines = [];
   if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime) && !afterClose(now)) lines.push(asapLine(now));
-  else if (afterClose(now)) {
-    const when = comingDelivery(now);
-    if (order.deliveryTime && !/as soon as possible/i.test(order.deliveryTime)) {
-      lines.push("Delivery starts from " + when + ", at " + order.deliveryTime + " tomorrow.");
-    } else lines.push("Delivery starts from " + when + ".");
-  } else if (order.deliveryTime) lines.push("It'll be delivered today at " + order.deliveryTime + ".");
+  else if (afterClose(now)) lines.push(closedDeliverySentence(order, now));
+  else if (order.deliveryTime) lines.push("It'll be delivered today at " + order.deliveryTime + ".");
   else lines.push("It'll be delivered today.");
   lines.push(PAYMENT_SOON);
   return lines.join("\n");
@@ -1083,6 +1106,12 @@ function conveysStep(template, body) {
   };
   const extra = [];
   if (/10 AM/i.test(template) && (step === "closed" || step === "payment" || step === "logistics")) extra.push(/10\s*AM/i);
+  if (step === "payment") {
+    const clock = String(template).match(/\bat\s+(\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?)\b/i);
+    if (clock) extra.push(new RegExp(clock[1].replace(/\s+/g, "\\s*").replace(/\./g, "\\."), "i"));
+    if (/\btomorrow\b/i.test(template)) extra.push(/\btomorrow\b/i);
+    else if (/\bthis morning\b/i.test(template)) extra.push(/\bthis morning\b/i);
+  }
   if (/graftonflowersqatar\.com/i.test(template) && step === "ask-order") extra.push(/graftonflowersqatar\.com/i);
   const main = checks[step];
   if (main && !main.test(body)) return false;

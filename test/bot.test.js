@@ -407,14 +407,55 @@ test("a closed-hours pick goes to the gift card once, then payment for 11 am tom
   const paid = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
   assert.equal(paid.mode, "human");
   assert.equal(paid.waitingPayment, true);
-  assert.match(paid.text, /from 10 AM tomorrow/);
-  assert.match(paid.text, /11 am tomorrow/);
+  assert.match(paid.text, /We'll deliver it tomorrow at 11 am\./);
+  assert.doesNotMatch(paid.text, /from 10 AM tomorrow, at/);
   assert.match(paid.text, /15 minutes/);
   assert.doesNotMatch(paid.text, /gift card/i);
   const paidParts = paid.text.split(/\n+/);
   assert.match(paidParts[paidParts.length - 1], /15 minutes/);
   const again = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
   assert.doesNotMatch(again.text, /gift card message sent across/);
+});
+
+test("a 7 pm delivery tomorrow does not require the 10 AM phrase", () => {
+  const now = new Date("2026-12-16T18:30:00.000Z");
+  const catalog = CATALOG.concat([{
+    name: "Melia",
+    url: "https://graftonflowersqatar.com/en/product/melia",
+    image: "https://graftonflowersqatar.com/api/media/melia/640.webp",
+    priceQar: 350
+  }]);
+  const paid = turn({
+    text: "50011223, 7pm",
+    order: { productName: "Melia", priceQar: 350, giftCard: "To Mum, with love", stage: "details" },
+    firstReply: false,
+    now,
+    catalog
+  });
+  assert.equal(paid.mode, "human");
+  assert.match(paid.text, /We'll deliver it tomorrow at 7 pm\./);
+  assert.match(paid.text, /15 minutes/);
+  assert.doesNotMatch(paid.text, /from 10 AM tomorrow/);
+  const messages = [
+    "Thanks, we’ve got her number. Delivery will be at 7 pm tomorrow.",
+    "I’ll send you a payment link shortly. It’s active for 15 minutes; once paid, we’ll confirm your order and start preparing Melia."
+  ];
+  const accepted = bot.validateWording(messages, {
+    template: paid.text,
+    catalog,
+    now,
+    transcript: [{ from: "customer", text: "To Mum, with love" }, { from: "customer", text: "50011223, 7pm" }]
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  const tooEarly = turn({
+    text: "50011223 at 9am",
+    order: { productName: "Melia", priceQar: 350, giftCard: "", stage: "details" },
+    firstReply: false,
+    now,
+    catalog
+  });
+  assert.match(tooEarly.text, /Delivery starts from 10 AM tomorrow\./);
+  assert.doesNotMatch(tooEarly.text, /We'll deliver it tomorrow at 9 am/);
 });
 
 test("the payment message stays after the 90 minute line", () => {
@@ -486,8 +527,8 @@ test("the shop is closed from 9 PM until 8 AM Qatar time", () => {
     firstReply: false,
     now: new Date("2026-12-16T00:00:00.000Z")
   });
-  assert.match(early.text, /10 AM this morning/);
-  assert.doesNotMatch(early.text, /10 AM tomorrow/);
+  assert.match(early.text, /We'll deliver it this morning at 11 am\./);
+  assert.doesNotMatch(early.text, /10 AM tomorrow|from 10 AM/);
 });
 
 test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
@@ -504,8 +545,8 @@ test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
     firstReply: false,
     now: new Date("2026-12-16T18:30:00.000Z")
   });
-  assert.match(order.text, /10 AM tomorrow/);
-  assert.doesNotMatch(order.text, /https?:\/\/|7:30/);
+  assert.match(order.text, /We'll deliver it tomorrow at 5 pm\./);
+  assert.doesNotMatch(order.text, /from 10 AM tomorrow, at|https?:\/\/|7:30/);
 });
 
 test("only a deliberate Human pause is kept when older defaults move to Bot", () => {
