@@ -231,6 +231,42 @@ test("a gift card yes waits for the message, and as soon as possible mentions 90
   assert.doesNotMatch(asap.text, /https?:\/\/|\bdate\b/i);
 });
 
+test("the shop is closed from 9 PM until 8 AM Qatar time", () => {
+  const hours = [
+    ["2026-12-16T18:00:00.000Z", true, "10 AM tomorrow"],
+    ["2026-12-16T20:00:00.000Z", true, "10 AM tomorrow"],
+    ["2026-12-16T21:00:00.000Z", true, "10 AM this morning"],
+    ["2026-12-16T00:00:00.000Z", true, "10 AM this morning"],
+    ["2026-12-16T04:59:00.000Z", true, "10 AM this morning"],
+    ["2026-12-16T05:00:00.000Z", false, ""],
+    ["2026-12-16T09:00:00.000Z", false, ""]
+  ];
+  for (const [iso, closed, when] of hours) {
+    const now = new Date(iso);
+    assert.equal(bot.afterClose(now), closed, iso);
+    const reply = turn({ text: "Hi", now: now });
+    assert.doesNotMatch(reply.text, /7:30|7\.30/, iso);
+    if (closed) {
+      assert.equal(bot.comingDelivery(now), when, iso);
+      assert.match(reply.text, /closed at the moment/, iso);
+      assert.match(reply.text, new RegExp(when.replace(" ", "\\s")), iso);
+      assert.match(reply.text, /https:\/\/graftonflowersqatar\.com\//, iso);
+      assert.match(reply.text, /place an order/, iso);
+    } else {
+      assert.doesNotMatch(reply.text, /closed at the moment/, iso);
+      assert.match(reply.text, /Hello, good /, iso);
+    }
+  }
+  const early = turn({
+    text: "55551212 at 11 am",
+    order: { productName: "Cruz", priceQar: 340, giftCard: "", stage: "details" },
+    firstReply: false,
+    now: new Date("2026-12-16T00:00:00.000Z")
+  });
+  assert.match(early.text, /10 AM this morning/);
+  assert.doesNotMatch(early.text, /10 AM tomorrow/);
+});
+
 test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
   const late = turn({ text: "Hi", now: new Date("2026-12-16T18:30:00.000Z") });
   assert.match(late.text, /Hello, good evening/);

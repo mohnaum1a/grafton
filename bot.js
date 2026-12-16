@@ -28,7 +28,7 @@ const SYSTEM_PROMPT = [
   "Every arrangement in the catalog is available. If the customer's photo or request does not match one of them, it is not available. Do not invent stock, sold-out status, prices, or opening hours.",
   "Never write a payment link, checkout URL, order URL, or access token. A person sends the payment link.",
   "Do not say an order is paid, confirmed, delivered, or ready.",
-  "Do not ask for a delivery date. Before 9 PM Qatar time, delivery is today during business hours. At or after 9 PM, the shop is closed and delivery is from 10 AM tomorrow. The shop asks about a gift card before the recipient mobile number and delivery time.",
+  "Do not ask for a delivery date. The shop is open from 8 AM until 9 PM Qatar time, and delivery is today during those hours. From 9 PM until 8 AM the shop is closed. Delivery then starts at 10 AM on the coming morning. The shop asks about a gift card before the recipient mobile number and delivery time.",
   "A complaint, a refund, or a custom arrangement that is not in the catalog must be handed to a person.",
   "Return JSON only with keys action, available, productName, suggestions.",
   "action is reply, handover_complaint, handover_refund, or handover_custom.",
@@ -211,7 +211,12 @@ function greetingFor(date) {
 }
 
 function afterClose(date) {
-  return qatarHour(date) >= 21;
+  const hour = qatarHour(date);
+  return hour >= 21 || hour < 8;
+}
+
+function comingDelivery(date) {
+  return qatarHour(date) >= 21 ? "10 AM tomorrow" : "10 AM this morning";
 }
 
 function openerIndex(date) {
@@ -381,12 +386,14 @@ function askSentence(missing) {
 }
 
 function closedLine(now) {
-  return "We are closed at the moment, but you can place an order now and it can be delivered tomorrow. Delivery starts from 10 AM tomorrow.";
+  const when = comingDelivery(now);
+  const day = qatarHour(now) >= 21 ? "tomorrow" : "this morning";
+  return "We are closed at the moment, but you can place an order now and it can be delivered " + day + ". Delivery starts from " + when + ". Would you like to visit " + WEBSITE_URL + " to make the purchase?";
 }
 
 function deliveryAsk(now, order) {
   const when = afterClose(now)
-    ? "The order will be attended to from 10 AM tomorrow."
+    ? "The order will be attended to from " + comingDelivery(now) + "."
     : "The order will be delivered today, during business hours.";
   const missing = [];
   if (!order.recipient) missing.push("the recipient's mobile number");
@@ -413,7 +420,7 @@ function giftAskText(order) {
 function paymentSoonText(order, now) {
   const lines = [PAYMENT_SOON];
   if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime)) lines.push(asapLine(now));
-  else if (afterClose(now)) lines.push("The order will be attended to from 10 AM tomorrow.");
+  else if (afterClose(now)) lines.push("The order will be attended to from " + comingDelivery(now) + ".");
   else if (order.deliveryTime) lines.push("The order will be delivered today, during business hours, at " + order.deliveryTime + ".");
   else lines.push("The order will be delivered today, during business hours.");
   return lines.join("\n");
@@ -431,10 +438,7 @@ function unavailableText(suggestions) {
 
 function openingBody(now) {
   const lines = [];
-  if (afterClose(now)) {
-    lines.push(closedLine(now));
-    lines.push("Would you like to visit " + WEBSITE_URL + " to make the purchase?");
-  }
+  if (afterClose(now)) lines.push(closedLine(now));
   lines.push(OPENERS[openerIndex(now)]);
   return lines.join("\n");
 }
@@ -832,6 +836,8 @@ module.exports = {
   hasArabic,
   windowOpen,
   greetingFor,
+  afterClose,
+  comingDelivery,
   containsPaymentLink,
   isSafeBotText,
   redactForModel,
