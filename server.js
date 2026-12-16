@@ -358,7 +358,7 @@ function createServer(options = {}) {
           // Acknowledge either way. A disk error must not crash verification.
         }
         const task = parsed && typeof parsed === "object"
-          ? enqueueState(() => botOnInbound(parsed, receivedAt))
+          ? botOnInbound(parsed, receivedAt)
           : Promise.resolve();
         const acknowledge = () => {
           if (res.headersSent) return;
@@ -731,6 +731,47 @@ function createServer(options = {}) {
     return bot.validModel(typeof raw === "string" ? raw : "");
   }
 
+  const replyDelayMs = options.replyDelayMs == null ? 0 : Number(options.replyDelayMs);
+  const bubbleDelayMs = options.bubbleDelayMs == null ? null : Number(options.bubbleDelayMs);
+  const typingIndicator = options.typingIndicator !== false;
+  const pendingReplies = new Map();
+
+  function waitBubble(text) {
+    const ms = bubbleDelayMs == null ? bot.bubblePauseMs(text) : bubbleDelayMs;
+    if (!ms) return Promise.resolve();
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function queueBotReply(phone, batch) {
+    let slot = pendingReplies.get(phone);
+    if (!slot) {
+      slot = { items: [], waiters: [], timer: null };
+      pendingReplies.set(phone, slot);
+    }
+    slot.items.push(...batch);
+    const promise = new Promise((resolve) => slot.waiters.push(resolve));
+    if (slot.timer) clearTimeout(slot.timer);
+    const fire = () => {
+      const current = pendingReplies.get(phone);
+      if (!current) return;
+      const items = current.items.slice();
+      const waiters = current.waiters.slice();
+      if (current.timer) clearTimeout(current.timer);
+      pendingReplies.delete(phone);
+      enqueueState(() => replyIfBot(phone, items)).then(() => {
+        waiters.forEach((fn) => fn());
+      }, () => {
+        waiters.forEach((fn) => fn());
+      });
+    };
+    if (!replyDelayMs) fire();
+    else {
+      slot.timer = setTimeout(fire, replyDelayMs);
+      if (typeof slot.timer.unref === "function") slot.timer.unref();
+    }
+    return promise;
+  }
+
   async function botOnInbound(body, receivedAt) {
     const items = inboundMessages(body, receivedAt);
     const groups = new Map();
@@ -738,8 +779,32 @@ function createServer(options = {}) {
       if (!groups.has(item.phone)) groups.set(item.phone, []);
       groups.get(item.phone).push(item);
     }
+    const tasks = [];
     for (const [phone, batch] of groups) {
-      await replyIfBot(phone, batch);
+      const state = loadState();
+      const human = state.chats && state.chats[phone] && state.chats[phone].mode === "human";
+      if (!human && typingIndicator) {
+        for (const item of batch) {
+          if (item.id) await markRead(item.id);
+        }
+      }
+      tasks.push(queueBotReply(phone, batch));
+    }
+    await Promise.all(tasks);
+  }
+
+  async function markRead(messageId) {
+    const token = configuredAccessToken();
+    if (!token || !messageId) return;
+    try {
+      await deliverWhatsApp(token, {
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: messageId,
+        typing_indicator: { type: "text" }
+      });
+    } catch (err) {
+      console.error("typing indicator failed");
     }
   }
 
@@ -828,21 +893,24 @@ function createServer(options = {}) {
     input.order = catalogChat.order;
     let decision = bot.resolveTurn(input);
     if (decision.needsModel) {
-      if (!configuredOpenAIKey()) return;
-      const image = await customerImage(batch);
-      input.imageMissing = hasImage && !image;
-      const imageChat = currentBotChat(phone);
-      if (!imageChat) return;
-      input.order = imageChat.order;
-      try {
-        input.model = await askModel(configuredOpenAIKey(), {
-          model: configuredModel(),
-          catalog: input.catalog,
-          transcript,
-          image,
-          imageMissing: input.imageMissing
-        });
-      } catch (err) {
+      if (configuredOpenAIKey()) {
+        const image = await customerImage(batch);
+        input.imageMissing = hasImage && !image;
+        const imageChat = currentBotChat(phone);
+        if (!imageChat) return;
+        input.order = imageChat.order;
+        try {
+          input.model = await askModel(configuredOpenAIKey(), {
+            model: configuredModel(),
+            catalog: input.catalog,
+            transcript,
+            image,
+            imageMissing: input.imageMissing
+          });
+        } catch (err) {
+          input.model = null;
+        }
+      } else {
         input.model = null;
       }
       const modelChat = currentBotChat(phone);
@@ -861,7 +929,8 @@ function createServer(options = {}) {
       applyBotDecision(loadState(), phone, decision, ids);
       return;
     }
-    if (decision.action !== "send" || !configuredOpenAIKey()) return;
+    if (decision.action !== "send") return;
+    if (!configuredAccessToken()) return;
     if (!bot.isSafeBotText(decision.text)) {
       applyBotDecision(loadState(), phone, {
         action: "handover",
@@ -872,19 +941,27 @@ function createServer(options = {}) {
       }, ids);
       return;
     }
-    const sent = await sendBotMessage(phone, decision.text);
-    if (!sent.ok) {
-      if (sent.blocked) {
-        applyBotDecision(loadState(), phone, {
-          action: "handover",
-          mode: "human",
-          label: "Payment",
-          note: "Bot paused before sending a reply that was not safe. A person needs to answer.",
-          order: decision.order
-        }, ids);
+    const messages = await wordMessages(decision.text, transcript, input.catalog);
+    let sentOk = false;
+    for (let i = 0; i < messages.length; i++) {
+      if (i) await waitBubble(messages[i]);
+      const sent = await sendBotMessage(phone, messages[i]);
+      if (!sent.ok) {
+        if (!sentOk && sent.blocked) {
+          applyBotDecision(loadState(), phone, {
+            action: "handover",
+            mode: "human",
+            label: "Payment",
+            note: "Bot paused before sending a reply that was not safe. A person needs to answer.",
+            order: decision.order
+          }, ids);
+        }
+        if (!sentOk) return;
+        break;
       }
-      return;
+      sentOk = true;
     }
+    if (!sentOk) return;
     const saved = loadState();
     if (saved.unreadable || !saved.chats) return;
     const chat = ensureChatState(saved, phone);
@@ -954,8 +1031,15 @@ function createServer(options = {}) {
         if (String(phone).endsWith("66635344")) continue;
         const text = bot.nudgeText();
         if (!bot.isSafeBotText(text)) continue;
-        const sent = await sendBotMessage(phone, text);
-        if (!sent.ok) continue;
+        const messages = await wordMessages(text, transcriptFor(phone, state), []);
+        let nudged = false;
+        for (let i = 0; i < messages.length; i++) {
+          if (i) await waitBubble(messages[i]);
+          const sent = await sendBotMessage(phone, messages[i]);
+          if (!sent.ok) break;
+          nudged = true;
+        }
+        if (!nudged) continue;
         chat.nudgeSent = true;
         chat.nudgedAt = now;
         saveState(state);
@@ -1023,6 +1107,47 @@ function createServer(options = {}) {
     const result = await deliverOpenAI(key, payload);
     if (!result || typeof result.status !== "number" || result.status < 200 || result.status >= 300) return null;
     return bot.parseModelContent(bot.completionText(result.body));
+  }
+
+  function withTimeout(promise, ms) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("timeout")), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  async function wordMessages(template, transcript, catalog) {
+    const fallback = bot.splitFallback(template);
+    const now = new Date(nowMs());
+    if (!configuredOpenAIKey()) {
+      console.error("bot wording fallback: missing_key");
+      return fallback;
+    }
+    try {
+      const payload = bot.buildWordingRequest({
+        model: configuredModel(),
+        transcript,
+        template,
+        catalog,
+        now
+      });
+      const result = await withTimeout(deliverOpenAI(configuredOpenAIKey(), payload), 8000);
+      if (!result || result.status < 200 || result.status >= 300) {
+        console.error("bot wording fallback: model_error");
+        return fallback;
+      }
+      const messages = bot.parseWordingMessages(bot.completionText(result.body));
+      const check = bot.validateWording(messages, { template, catalog, now, transcript });
+      if (!check.ok) {
+        console.error("bot wording fallback: " + check.reason);
+        return fallback;
+      }
+      return check.messages;
+    } catch (err) {
+      console.error("bot wording fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));
+      return fallback;
+    }
   }
 
   function deliverOpenAI(token, payload) {
@@ -1896,7 +2021,7 @@ function postWhatsApp(urlString, token, payload, allowNetwork) {
 
 if (require.main === module) {
   const host = process.env.HOST || "0.0.0.0";
-  const server = createServer();
+  const server = createServer({ replyDelayMs: 4000 });
   server.listen(port, host, () => console.log("Grafton inbox on http://" + host + ":" + port));
 }
 

@@ -88,7 +88,7 @@ test("an available arrangement asks about a gift card before the mobile number",
   assert.equal(asked.mode, "bot");
   assert.match(asked.text, /Hello, good afternoon/);
   assert.match(asked.text, /Pastel is available \(QAR 460\)/);
-  assert.match(asked.text, /Would you like to have a gift card message sent across, please\?/);
+  assert.match(asked.text, /Would you like to have a gift card message sent across\?/);
   assert.doesNotMatch(asked.text, /recipient's mobile number|delivery date|\bdate\b/i);
   assert.equal(bot.containsPaymentLink(asked.text), false);
   assert.equal(asked.order.productName, "Pastel");
@@ -102,7 +102,8 @@ test("declining the card and giving a mobile and time waits for a person to send
   assert.match(declined.text, /Okay, noted/);
   assert.match(declined.text, /mobile number/);
   assert.match(declined.text, /time you would like it delivered/);
-  assert.match(declined.text, /during business hours/);
+  assert.match(declined.text, /delivered today/);
+  assert.doesNotMatch(declined.text, /during business hours/);
   assert.equal(declined.order.giftCard, "");
   assert.doesNotMatch(declined.text, /https?:\/\//);
   assert.doesNotMatch(declined.text, /\bdate\b/i);
@@ -119,7 +120,10 @@ test("declining the card and giving a mobile and time waits for a person to send
   assert.match(ready.text, /send you a payment link over/);
   assert.match(ready.text, /active for 15 minutes/);
   assert.match(ready.text, /preparation of the arrangement can start/);
-  assert.match(ready.text, /during business hours, at 5 pm/);
+  assert.match(ready.text, /today at 5 pm/);
+  assert.doesNotMatch(ready.text, /during business hours/);
+  const readyParts = ready.text.split(/\n+/);
+  assert.match(readyParts[readyParts.length - 1], /15 minutes/);
   assert.doesNotMatch(ready.text, /https?:\/\/|\bdate\b/i);
   assert.equal(bot.containsPaymentLink(ready.text), false);
   assert.equal(ready.waitingPayment, true);
@@ -161,6 +165,35 @@ test("a model payment link is ignored and a photo match uses the catalog price",
   assert.match(unavailable.text, /Pearl \(QAR 550\)/);
   assert.doesNotMatch(unavailable.text, /Not A Real Flower|sold-out|sold out/i);
   assert.match(unavailable.text, /https:\/\/graftonflowersqatar\.com\//);
+});
+
+test("wording is rejected when the price, name, or link is wrong", () => {
+  const now = new Date("2026-12-16T12:00:00.000Z");
+  const template = bot.resolveTurn({
+    text: "Hi I want to order flowers",
+    now: now,
+    firstReply: true,
+    catalog: CATALOG,
+    order: bot.emptyOrder()
+  }).text;
+  const price = bot.validateWording(["Cruz is QAR 999. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(price.ok, false);
+  assert.equal(price.reason, "validation_price");
+  const name = bot.validateWording(["Roseville is lovely. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(name.ok, false);
+  assert.equal(name.reason, "validation_name");
+  const foreign = bot.validateWording(["What would you like to order? https://pay.example.com/order/1"], { template, catalog: CATALOG, now });
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.reason, "validation_link");
+  const pay = bot.validateWording(["What would you like to order? https://graftonflowersqatar.com/en/checkout?order_id=GFTN-1"], { template, catalog: CATALOG, now });
+  assert.equal(pay.ok, false);
+  assert.equal(pay.reason, "validation_link");
+  const unavailable = bot.validateWording(["Unfortunately this is unavailable. What would you like to order? https://graftonflowersqatar.com/"], { template, catalog: CATALOG, now });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.reason, "validation_step");
+  const parts = bot.splitFallback("Hello, good afternoon.\nWhat would you like to order?\nhttps://graftonflowersqatar.com/");
+  assert.deepEqual(parts, ["Hello, good afternoon.", "What would you like to order?", "https://graftonflowersqatar.com/"]);
+  assert.ok(bot.bubblePauseMs("Hi") >= 1500 && bot.bubblePauseMs("Hi") <= 3000);
 });
 
 test("a general order request does not say the arrangement is unavailable", () => {
@@ -269,6 +302,197 @@ test("a gift card yes waits for the message, and as soon as possible mentions 90
   assert.match(asap.text, /as soon as possible/);
   assert.match(asap.text, /active for 15 minutes/);
   assert.doesNotMatch(asap.text, /https?:\/\/|\bdate\b/i);
+  const asapParts = asap.text.split(/\n+/);
+  const soonAt = asapParts.findIndex((line) => /90 minutes/.test(line));
+  const payAt = asapParts.findIndex((line) => /15 minutes/.test(line));
+  assert.ok(soonAt >= 0 && payAt > soonAt);
+  assert.equal(payAt, asapParts.length - 1);
+});
+
+test("a price question quotes the arrangement and a later yes asks about the gift card", () => {
+  const now = new Date("2026-12-16T12:30:00.000Z");
+  const listed = turn({ text: "yes what do you have", now, firstReply: false, order: { stage: "greeted" } });
+  assert.equal(listed.order.stage, "browsing");
+  assert.match(listed.text, /These are available/);
+  assert.doesNotMatch(listed.text, /gift card/);
+
+  const quote = turn({ text: "how much is Pearl", now, firstReply: false, order: { stage: "browsing" } });
+  assert.equal(quote.order.stage, "quoted");
+  assert.equal(quote.order.productName, "Pearl");
+  assert.equal(quote.order.giftCard, null);
+  assert.match(quote.text, /Pearl is QAR 550/);
+  assert.match(quote.text, /Would you like to order it\?/);
+  assert.doesNotMatch(quote.text, /gift card|recipient's mobile/i);
+
+  const take = turn({ text: "ok I will take it", order: quote.order, firstReply: false, now });
+  assert.equal(take.order.stage, "gift-ask");
+  assert.match(take.text, /gift card/i);
+  assert.doesNotMatch(take.text, /recipient's mobile/);
+
+  const still = turn({ text: "ok I will take it", order: take.order, firstReply: false, now });
+  assert.equal(still.order.stage, "details");
+  assert.equal(still.order.giftCard, "");
+  assert.match(still.text, /mobile/);
+  assert.doesNotMatch(still.text, /gift card message sent across/);
+
+  const declined = turn({ text: "no card needed", order: take.order, firstReply: false, now });
+  assert.equal(declined.order.giftCard, "");
+  assert.equal(declined.order.stage, "details");
+  assert.match(declined.text, /mobile/);
+  assert.doesNotMatch(declined.text, /gift card message sent across/);
+
+  const cruz = turn({ text: "Can I get the Cruz", now, firstReply: false });
+  assert.equal(cruz.order.stage, "gift-ask");
+  assert.match(cruz.text, /Cruz is available \(QAR 340\)/);
+  assert.match(cruz.text, /gift card/i);
+  assert.doesNotMatch(cruz.text, /Kindly,/);
+
+  const timed = turn({
+    text: "55512345, around 6pm",
+    order: { productName: "Cruz", priceQar: 340, giftCard: "", stage: "details" },
+    firstReply: false,
+    now
+  });
+  assert.match(timed.text, /today at 6 pm/);
+  assert.doesNotMatch(timed.text, /during business hours/);
+  const timedParts = timed.text.split(/\n+/);
+  assert.match(timedParts[timedParts.length - 1], /15 minutes/);
+});
+
+test("a closed-hours pick goes to the gift card once, then payment for 11 am tomorrow", () => {
+  const now = new Date("2026-12-16T18:30:00.000Z");
+  const catalog = CATALOG.concat([{
+    name: "Savannah",
+    url: "https://graftonflowersqatar.com/en/product/savannah",
+    image: "https://graftonflowersqatar.com/api/media/savannah/640.webp",
+    priceQar: 240
+  }]);
+  const hello = turn({ text: "Hi, can I order flowers for tomorrow?", now, firstReply: true, catalog });
+  assert.equal(hello.needsModel, false);
+  assert.equal(hello.order.stage, "ask-item");
+  assert.match(hello.text, /closed at the moment/);
+  assert.match(hello.text, /10 AM tomorrow/);
+  assert.doesNotMatch(hello.text, /gift card/);
+
+  const picked = turn({ text: "Savannah please", order: hello.order, now, firstReply: false, catalog });
+  assert.equal(picked.order.stage, "gift-ask");
+  assert.equal(picked.order.productName, "Savannah");
+  assert.equal(picked.order.priceQar, 240);
+  assert.match(picked.text, /gift card/i);
+  assert.doesNotMatch(picked.text, /Would you like to order it\?/);
+  for (const phrase of ["Savannah", "I'll have Savannah", "I'd like Savannah", "let's go with Savannah"]) {
+    const choice = turn({ text: phrase, order: hello.order, now, firstReply: false, catalog });
+    assert.equal(choice.order.stage, "gift-ask", phrase);
+    assert.doesNotMatch(choice.text, /Would you like to order it\?/, phrase);
+  }
+
+  const card = turn({ text: "no card", order: picked.order, now, firstReply: false, catalog });
+  assert.equal(card.order.giftCard, "");
+  assert.equal(card.order.stage, "details");
+  assert.match(card.text, /recipient's mobile number/);
+  assert.match(card.text, /10 AM tomorrow/);
+  assert.doesNotMatch(card.text, /gift card message sent across/);
+  const movedOn = bot.validateWording([
+    "Of course, no card. Savannah is available for QAR 240.",
+    "Could you share the recipient's mobile number and your preferred delivery time? Delivery starts from 10 AM tomorrow."
+  ], { template: card.text, catalog, now });
+  assert.equal(movedOn.ok, true, movedOn.reason);
+  const wrongStep = bot.validateWording([
+    "Of course, no card. Savannah is available for QAR 240.",
+    "Could you share the recipient's mobile number and your preferred delivery time tomorrow?"
+  ], { template: picked.text, catalog, now });
+  assert.equal(wrongStep.ok, false);
+  assert.equal(wrongStep.reason, "validation_step");
+
+  const paid = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
+  assert.equal(paid.mode, "human");
+  assert.equal(paid.waitingPayment, true);
+  assert.match(paid.text, /We'll deliver it tomorrow at 11 am\./);
+  assert.doesNotMatch(paid.text, /from 10 AM tomorrow, at/);
+  assert.match(paid.text, /15 minutes/);
+  assert.doesNotMatch(paid.text, /gift card/i);
+  const paidParts = paid.text.split(/\n+/);
+  assert.match(paidParts[paidParts.length - 1], /15 minutes/);
+  const again = turn({ text: "66778899 at 11am", order: card.order, now, firstReply: false, catalog });
+  assert.doesNotMatch(again.text, /gift card message sent across/);
+});
+
+test("a 7 pm delivery tomorrow does not require the 10 AM phrase", () => {
+  const now = new Date("2026-12-16T18:30:00.000Z");
+  const catalog = CATALOG.concat([{
+    name: "Melia",
+    url: "https://graftonflowersqatar.com/en/product/melia",
+    image: "https://graftonflowersqatar.com/api/media/melia/640.webp",
+    priceQar: 350
+  }]);
+  const paid = turn({
+    text: "50011223, 7pm",
+    order: { productName: "Melia", priceQar: 350, giftCard: "To Mum, with love", stage: "details" },
+    firstReply: false,
+    now,
+    catalog
+  });
+  assert.equal(paid.mode, "human");
+  assert.match(paid.text, /We'll deliver it tomorrow at 7 pm\./);
+  assert.match(paid.text, /15 minutes/);
+  assert.doesNotMatch(paid.text, /from 10 AM tomorrow/);
+  const messages = [
+    "Thanks, we’ve got her number. Delivery will be at 7 pm tomorrow.",
+    "I’ll send you a payment link shortly. It’s active for 15 minutes; once paid, we’ll confirm your order and start preparing Melia."
+  ];
+  const accepted = bot.validateWording(messages, {
+    template: paid.text,
+    catalog,
+    now,
+    transcript: [{ from: "customer", text: "To Mum, with love" }, { from: "customer", text: "50011223, 7pm" }]
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  const tooEarly = turn({
+    text: "50011223 at 9am",
+    order: { productName: "Melia", priceQar: 350, giftCard: "", stage: "details" },
+    firstReply: false,
+    now,
+    catalog
+  });
+  assert.match(tooEarly.text, /Delivery starts from 10 AM tomorrow\./);
+  assert.doesNotMatch(tooEarly.text, /We'll deliver it tomorrow at 9 am/);
+});
+
+test("the payment message stays after the 90 minute line", () => {
+  const now = new Date("2026-12-16T12:30:00.000Z");
+  const asap = turn({
+    text: "33445566 asap",
+    order: { productName: "Pearl", priceQar: 550, giftCard: "", stage: "details" },
+    firstReply: false,
+    now
+  });
+  const parts = asap.text.split(/\n+/);
+  const soonAt = parts.findIndex((line) => /90 minutes/.test(line));
+  const payAt = parts.findIndex((line) => /15 minutes/.test(line));
+  assert.ok(soonAt >= 0 && payAt > soonAt);
+  assert.equal(payAt, parts.length - 1);
+  const template = asap.text;
+  const reversed = bot.validateWording([
+    "I'll send a payment link over. It's active for 15 minutes.",
+    "We usually need about 90 minutes."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(reversed.ok, false);
+  assert.equal(reversed.reason, "validation_step");
+  const natural = bot.validateWording([
+    "We usually need about 90 minutes, and we'll try to be quicker.",
+    "I'll send a payment link over in a moment. It's active for 15 minutes, and we'll start once it's paid."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(natural.ok, true);
+  const stiff = bot.validateWording([
+    "We can process the order for you during business hours. Kindly, share a time. The link is active for 15 minutes."
+  ], { template, catalog: CATALOG, now });
+  assert.equal(stiff.ok, false);
+  const request = bot.buildWordingRequest({ model: "", transcript: [{ from: "agent", text: "Pearl is QAR 550." }], template, catalog: CATALOG, now });
+  const prompt = JSON.stringify(request);
+  assert.match(prompt, /not the text to copy|in your own words/);
+  assert.match(prompt, /Would you like a gift card message with it/);
+  assert.match(prompt, /around 6 pm today/);
+  assert.match(prompt, /Pearl is QAR 550/);
 });
 
 test("the shop is closed from 9 PM until 8 AM Qatar time", () => {
@@ -303,8 +527,8 @@ test("the shop is closed from 9 PM until 8 AM Qatar time", () => {
     firstReply: false,
     now: new Date("2026-12-16T00:00:00.000Z")
   });
-  assert.match(early.text, /10 AM this morning/);
-  assert.doesNotMatch(early.text, /10 AM tomorrow/);
+  assert.match(early.text, /We'll deliver it this morning at 11 am\./);
+  assert.doesNotMatch(early.text, /10 AM tomorrow|from 10 AM/);
 });
 
 test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
@@ -321,8 +545,8 @@ test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
     firstReply: false,
     now: new Date("2026-12-16T18:30:00.000Z")
   });
-  assert.match(order.text, /10 AM tomorrow/);
-  assert.doesNotMatch(order.text, /https?:\/\/|7:30/);
+  assert.match(order.text, /We'll deliver it tomorrow at 5 pm\./);
+  assert.doesNotMatch(order.text, /from 10 AM tomorrow, at|https?:\/\/|7:30/);
 });
 
 test("only a deliberate Human pause is kept when older defaults move to Bot", () => {
