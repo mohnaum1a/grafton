@@ -285,6 +285,26 @@ test("after 9 PM the bot is closed but takes an order for tomorrow", () => {
   assert.doesNotMatch(order.text, /https?:\/\/|7:30/);
 });
 
+test("only a deliberate Human pause is kept when older defaults move to Bot", () => {
+  assert.equal(bot.intentionalHuman({ mode: "human", assignee: "staff2", labels: ["Order help"], notes: [] }), false);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Ironman took over this chat. Bot paused." }] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", waitingPayment: true, notes: [] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", order: { waitingPayment: true }, notes: [] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Waiting for a person to send the payment link. Bot paused." }] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Complaint handed to the team. Bot paused." }] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Refund request handed to the team. Bot paused." }] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Custom request handed to the team. Bot paused." }] }), true);
+  assert.equal(bot.intentionalHuman({ mode: "human", notes: [{ text: "Bot paused before sending a reply that was not safe. A person needs to answer." }] }), true);
+  assert.equal(bot.intentionalHuman({
+    mode: "human",
+    notes: [
+      { text: "Ironman took over this chat. Bot paused." },
+      { text: "Chat handed back to the bot." }
+    ]
+  }), false);
+  assert.equal(bot.intentionalHuman({ mode: "bot", notes: [{ text: "Ironman took over this chat. Bot paused." }] }), false);
+});
+
 test("a nudge is sent once after an hour in bot mode and not while waiting for payment", () => {
   const start = Date.parse("2026-12-16T12:00:00.000Z");
   const quiet = {

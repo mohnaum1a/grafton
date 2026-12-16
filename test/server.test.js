@@ -1960,40 +1960,97 @@ test("the bot nudges once after 60 minutes and stays quiet in Human mode", async
   });
 });
 
-test("existing chats stay Human and a chat created after startup starts in Bot", async () => {
+test("older default Human chats move to Bot and deliberate pauses stay Human", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-migrate-"));
-  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
-    receivedAt: "2026-12-01T10:00:00.000Z",
-    body: JSON.stringify({
-      messages: [{ from: "97455550001", id: "old", timestamp: "1710000000", type: "text", text: { body: "Old chat" } }]
-    })
-  }) + "\n");
+  const stored = {
+    chats: {
+      "97455550011": { mode: "human", assignee: "staff2", labels: ["Order help"], notes: [{ t: 1, text: "Saved assignment" }] },
+      "97455550012": { mode: "human", assignee: "staff1", labels: ["Payment"], notes: [{ t: 2, text: "Ironman took over this chat. Bot paused." }] },
+      "97455550013": {
+        mode: "human",
+        assignee: "",
+        labels: ["Payment"],
+        waitingPayment: true,
+        order: { productName: "Pastel", waitingPayment: true, giftCard: "", recipient: "55551212", deliveryTime: "5 pm" },
+        notes: [{ t: 3, text: "Waiting for a person to send the payment link. Bot paused." }]
+      },
+      "97455550014": { mode: "human", assignee: "", labels: ["Complaint"], notes: [{ t: 4, text: "Complaint handed to the team. Bot paused." }] },
+      "97455550015": { mode: "human", assignee: "", labels: [], notes: [{ t: 5, text: "Refund request handed to the team. Bot paused." }] },
+      "97455550016": { mode: "human", assignee: "", labels: [], notes: [{ t: 6, text: "Custom request handed to the team. Bot paused." }] },
+      "97455550017": { mode: "bot", assignee: "staff3", labels: ["Product question"], notes: [] },
+      "97466635344": { mode: "human", assignee: "", labels: ["Order help"], notes: [] }
+    }
+  };
+  fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(stored));
+  fs.writeFileSync(path.join(dir, "mode-default.json"), JSON.stringify({ keptHuman: true }));
+  let sends = 0;
   const server = createServer({
     dataDir: dir,
     tokenFile: path.join(dir, "missing-token"),
     inboxPassword: INBOX_PASSWORD,
-    accessToken: "",
-    openaiApiKey: "",
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
     allowCatalogNetwork: false,
     allowGraphNetwork: false,
-    awaitBot: true
+    awaitBot: true,
+    whatsappRequest: () => {
+      sends += 1;
+      return acceptedGraph("wamid.NO");
+    }
   });
   const port = await listen(server);
   try {
     const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
-    assert.equal(state.chats["97455550001"].mode, "human");
-    const posted = await req(port, "POST", "/webhook", recentPayload("97455550002", "new", {
-      type: "text",
-      text: { body: "Hi" }
-    }));
-    assert.equal(posted.status, 200);
-    const auth = await session(port, "owner", INBOX_PASSWORD);
-    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(listed.chats.find((item) => item.id === "wa:97455550001").mode, "human");
-    assert.equal(listed.chats.find((item) => item.id === "wa:97455550002").mode, "bot");
+    assert.equal(state.chats["97455550011"].mode, "bot");
+    assert.equal(state.chats["97455550011"].assignee, "staff2");
+    assert.deepEqual(state.chats["97455550011"].labels, ["Order help"]);
+    assert.equal(state.chats["97455550011"].notes[0].text, "Saved assignment");
+    assert.equal(state.chats["97455550012"].mode, "human");
+    assert.equal(state.chats["97455550013"].mode, "human");
+    assert.equal(state.chats["97455550013"].order.productName, "Pastel");
+    assert.equal(state.chats["97455550014"].mode, "human");
+    assert.equal(state.chats["97455550015"].mode, "human");
+    assert.equal(state.chats["97455550016"].mode, "human");
+    assert.equal(state.chats["97455550017"].mode, "bot");
+    assert.equal(state.chats["97455550017"].assignee, "staff3");
+    assert.equal(state.chats["97466635344"].mode, "human");
+    assert.equal(sends, 0);
     assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
+    assert.equal(fs.existsSync(path.join(dir, "mode-default.json")), true);
+    assert.equal(fs.existsSync(path.join(dir, "mode-bot-default.json")), true);
   } finally {
     await close(server);
+  }
+
+  stateAfterStaff(dir);
+  let sendsAgain = 0;
+  const second = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    allowCatalogNetwork: false,
+    allowGraphNetwork: false,
+    whatsappRequest: () => {
+      sendsAgain += 1;
+      return acceptedGraph("wamid.NO");
+    }
+  });
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(state.chats["97455550011"].mode, "human");
+    assert.equal(state.chats["97455550011"].notes[1].text, "Aquaman took over this chat. Bot paused.");
+    assert.equal(state.chats["97455550013"].mode, "human");
+    assert.equal(sendsAgain, 0);
+  } finally {
+    await close(second);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function stateAfterStaff(dir) {
+  const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+  state.chats["97455550011"].mode = "human";
+  state.chats["97455550011"].notes.push({ t: 9, text: "Aquaman took over this chat. Bot paused." });
+  fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(state));
+}

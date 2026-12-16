@@ -725,6 +725,21 @@ function resolveTurn(input) {
   return sendDecision(order, withTone(openingBody(tone.now), tone));
 }
 
+function intentionalHuman(chat) {
+  if (!chat || chat.mode !== "human") return false;
+  if (chat.waitingPayment === true) return true;
+  const order = chat.order && typeof chat.order === "object" ? chat.order : null;
+  if (order && order.waitingPayment === true) return true;
+  const notes = Array.isArray(chat.notes) ? chat.notes : [];
+  let latest = "";
+  for (const note of notes) {
+    const text = note && typeof note.text === "string" ? note.text.trim() : "";
+    if (/took over this chat/.test(text) || /Bot paused/.test(text)) latest = "human";
+    else if (/handed back to the bot\.$/i.test(text)) latest = "bot";
+  }
+  return latest === "human";
+}
+
 function shouldNudge(chat, now, delayMs) {
   if (!chat || chat.mode === "human" || chat.waitingPayment) return false;
   if (chat.nudgeSent) return false;
@@ -848,6 +863,7 @@ module.exports = {
   missingDetails,
   resolveTurn,
   shouldNudge,
+  intentionalHuman,
   nudgeText,
   NUDGE_DELAY_MS,
   NUDGE_TEXT,
