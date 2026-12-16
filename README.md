@@ -51,6 +51,6 @@ Set `DATA_DIR=/var/data`. The app creates the three files inside that directory.
 
 - A signed-in person can assign a real WhatsApp chat to Ironman, Aquaman, Wolverine, or Hulk. The chat list shows that name. Clearing the choice stores Unassigned.
 - Starter labels are Product question, Order help, Payment, and Complaint. A signed-in person can add or remove those, and can add a short custom label. The chat list can be filtered by label.
-- Real WhatsApp chats have the same Bot/Human switch as the sample chats. Human lets the signed-in person reply and send a manual payment link. Bot hides the composer. Switching mode, including handing a chat back to Bot, does not send a WhatsApp message. There is no automatic bot yet.
+- Real WhatsApp chats have the same Bot/Human switch as the sample chats. A chat that has never been switched starts in Human mode, so a signed-in person can reply and send a manual payment link right away. Bot hides the composer until the chat is switched back to Human. Switching mode, including handing a chat back to Bot, does not send a WhatsApp message. There is no automatic bot yet.
 
 Replies and payment links still go out from +974 3348 9933 (phone number id `1441636122374099`) through `POST /api/reply` when `WHATSAPP_ACCESS_TOKEN` is set.

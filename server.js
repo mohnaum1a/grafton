@@ -14,8 +14,10 @@
 // Chats, replies, assignments, labels, bot/human mode, and that staff
 // attribution are written under DATA_DIR (default: webhook-data next to this
 // file). Mount a persistent disk at that path on Render or the files are lost
-// on deploy. POST /api/chat updates assignment, labels, and mode. Changing mode
-// does not send a WhatsApp message.
+// on deploy. POST /api/chat updates assignment, labels, and mode. A real
+// WhatsApp chat stays in Human mode until someone switches it to Bot, so the
+// reply box is available immediately. Changing mode does not send a WhatsApp
+// message.
 // Do not commit the password, staff passwords, the access token, or the verify
 // token. /privacy, /data-deletion, /icon.png, and /webhook do not use a password.
 const http = require("http");
@@ -695,7 +697,7 @@ function labelCatalog(state) {
 function ensureChatState(state, phone) {
   const current = state.chats[phone];
   const chat = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-  chat.mode = chat.mode === "human" ? "human" : "bot";
+  chat.mode = chat.mode === "bot" ? "bot" : "human";
   chat.assignee = typeof chat.assignee === "string" ? chat.assignee : "";
   const labels = [];
   if (Array.isArray(chat.labels)) {
@@ -851,7 +853,7 @@ function applyChatState(chat, phone, state, staff) {
       if (clean && labels.indexOf(clean) === -1) labels.push(clean);
     }
   }
-  chat.mode = record.mode === "human" ? "human" : "bot";
+  chat.mode = record.mode === "bot" ? "bot" : "human";
   chat.assignee = assignee;
   chat.assigneeName = found ? found.name : "";
   chat.labels = labels;

@@ -53,6 +53,11 @@
 
   function push(c, from, text, extra) { c.messages.push(Object.assign({ from, text, t: Date.now() }, extra || {})); }
 
+  function modeOf(c) {
+    if (c && c.source === "whatsapp") return c.mode === "bot" ? "bot" : "human";
+    return c && c.mode === "human" ? "human" : "bot";
+  }
+
   function inFilter(c) {
     if (labelFilter) {
       return c.source === "whatsapp" && Array.isArray(c.labels) && c.labels.indexOf(labelFilter) !== -1;
@@ -60,7 +65,7 @@
     if (filter === "all") return true;
     if (filter === "whatsapp") return c.source === "whatsapp";
     if (filter === "needs") return needsHuman(c);
-    if (filter === "bot" || filter === "human") return (c.mode === "human" ? "human" : "bot") === filter;
+    if (filter === "bot" || filter === "human") return modeOf(c) === filter;
     return false;
   }
 
@@ -87,7 +92,7 @@
     $("chatList").innerHTML = items.map((c) => {
       const l = last(c);
       const wa = c.source === "whatsapp";
-      const mode = c.mode === "human" ? "human" : "bot";
+      const mode = modeOf(c);
       const labels = wa && Array.isArray(c.labels) ? c.labels : [];
       return '<li class="chat-item' + (c.id === selected ? " selected" : "") + '" data-id="' + esc(c.id) + '" data-source="' + (wa ? "whatsapp" : "sample") + '">' +
         '<div class="row"><span class="chat-name">' + esc(c.name) + ' <span class="chat-time">' + esc(c.phone) + '</span></span><span class="chat-time">' + fmt(l.t) + '</span></div>' +
@@ -151,7 +156,7 @@
   }
 
   function renderWhatsApp(c, el) {
-    const human = c.mode === "human";
+    const human = modeOf(c) === "human";
     const via = sendingConfigured ? " · replies send from +974 3348 9933" : " · received message";
     let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge wa">WhatsApp</span> <span class="badge ' + (human ? "human" : "bot") + '">' + (human ? "Human" : "Bot") + "</span></h2>" +
       '<div class="phone">' + esc(c.phone) + via + "</div></div>" + modeControls(human) + "</div>";
@@ -228,7 +233,7 @@
     if (el) el.textContent = message;
   }
   async function deliverWhatsApp(c, text, link) {
-    if (!c || c.source !== "whatsapp" || c.mode !== "human" || typeof c.id !== "string" || replyInFlight) return;
+    if (!c || c.source !== "whatsapp" || modeOf(c) !== "human" || typeof c.id !== "string" || replyInFlight) return;
     const errId = link ? "payErr" : "replyErr";
     if (link) {
       if (!paymentLink.test(text)) {
@@ -353,7 +358,7 @@
         const value = e.target.value.trim();
         if (value) updateChat(c, { addLabel: value });
       }
-      if (c.mode !== "human" || !sendingConfigured) return;
+      if (modeOf(c) !== "human" || !sendingConfigured) return;
       if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendWhatsAppReply(c); }
       if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendWhatsAppPay(c); }
       return;

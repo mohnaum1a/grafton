@@ -1076,7 +1076,7 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     const auth = basic("staff1", STAFF_PASSWORDS.staff1);
     const other = basic("staff4", STAFF_PASSWORDS.staff4);
     const before = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(before.chats[0].mode, "bot");
+    assert.equal(before.chats[0].mode, "human");
     assert.equal(before.chats[0].assignee, "");
     assert.deepEqual(before.chats[0].labels, []);
     assert.deepEqual(before.labels, ["Product question", "Order help", "Payment", "Complaint"]);
@@ -1102,6 +1102,9 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     }), other);
     assert.equal(removed.status, 200);
     assert.deepEqual(JSON.parse(removed.body.toString("utf8")).labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
+    const labeled = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(labeled.chats[0].mode, "human");
+    assert.deepEqual(labeled.chats[0].messages.map((m) => m.text), ["Where is my order?"]);
 
     const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
     assert.equal(human.status, 200);
@@ -1109,6 +1112,11 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     assert.equal(again.status, 200);
     const handed = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), other);
     assert.equal(handed.status, 200);
+    const restored = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(restored.status, 200);
+    assert.equal(JSON.parse(restored.body.toString("utf8")).mode, "human");
+    const handedAgain = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), other);
+    assert.equal(handedAgain.status, 200);
     assert.equal(calls, 0);
     assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
 
@@ -1120,10 +1128,11 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     assert.deepEqual(chat.labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
     assert.deepEqual(chat.messages.map((m) => m.text), [
       "Where is my order?",
+      "Chat handed back to the bot.",
       "Ironman took over this chat. Bot paused.",
       "Chat handed back to the bot."
     ]);
-    assert.deepEqual(chat.messages.slice(1).map((m) => m.from), ["system", "system"]);
+    assert.deepEqual(chat.messages.slice(1).map((m) => m.from), ["system", "system", "system"]);
     assert.ok(listed.labels.includes("Wedding rush"));
     assert.equal(listed.labels.includes("Payment"), true);
 
@@ -1168,9 +1177,8 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
   }, async (port) => {
     await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
     const auth = basic("staff4", STAFF_PASSWORDS.staff4);
-    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
-    assert.equal(human.status, 200);
-    assert.equal(seen.length, 0);
+    const initial = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(initial.chats[0].mode, "human");
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "Here is the payment link https://pay.example.com/order/sample-3"
@@ -1178,6 +1186,14 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
     assert.equal(sent.status, 200);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].payload.type, "text");
+    const back = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), auth);
+    assert.equal(back.status, 200);
+    assert.equal(seen.length, 1);
+    const paused = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(paused.chats[0].mode, "bot");
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(human.status, 200);
+    assert.equal(seen.length, 1);
     const pay = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "https://pay.example.com/order/sample-3",
@@ -1186,11 +1202,8 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
     assert.equal(pay.status, 200);
     assert.equal(seen.length, 2);
     assert.equal(seen[1].payload.text.preview_url, true);
-    const back = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), auth);
-    assert.equal(back.status, 200);
-    assert.equal(seen.length, 2);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(listed.chats[0].mode, "bot");
+    assert.equal(listed.chats[0].mode, "human");
     assert.equal(listed.chats[0].messages.some((m) => m.staffName === "Lina" && m.text.startsWith("Here is the payment link")), true);
   });
 });
@@ -1207,6 +1220,7 @@ test("the inbox page exposes staff, assignment, labels, and the bot switch", asy
     assert.match(page, /Payment/);
     assert.match(page, /Complaint/);
     assert.match(page, /id="who"/);
+    assert.match(js, /source === "whatsapp"\) return c\.mode === "bot" \? "bot" : "human"/);
     assert.match(js, /Signed in as/);
     assert.match(js, /Ironman/);
     assert.match(js, /Aquaman/);
