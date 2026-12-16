@@ -1,14 +1,25 @@
 // Grafton Flowers inbox + WhatsApp webhook receiver. No dependencies.
 // Usage: node server.js [port]
-// The inbox page, GET /api/messages, and POST /api/reply use HTTP Basic auth.
-// The password is INBOX_PASSWORD; the username can be anything. If that variable
-// is unset, those stay closed and stored messages are not returned.
+// The inbox page, GET /api/messages, POST /api/reply, and POST /api/chat use
+// HTTP Basic auth. The owner password is INBOX_PASSWORD and the username can be
+// anything. The four customer-service sign-ins default to Ironman, Aquaman,
+// Wolverine, and Hulk (STAFF_N_USER, STAFF_N_PASSWORD, and STAFF_N_NAME).
+// If no owner password and no staff password is set, the inbox
+// stays closed and stored messages are not returned.
 // POST /api/reply sends a text reply through the WhatsApp Cloud API from phone
 // number id 1441636122374099 (+974 3348 9933). The access token is
 // WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the inbox
 // says sending is not configured. Replies are stored separately from webhook
-// events. Do not commit the password, the access token, or the verify token.
-// /privacy, /data-deletion, /icon.png, and /webhook do not use this password.
+// events and record which signed-in person sent them.
+// Chats, replies, assignments, labels, bot/human mode, and that staff
+// attribution are written under DATA_DIR (default: webhook-data next to this
+// file). Mount a persistent disk at that path on Render or the files are lost
+// on deploy. POST /api/chat updates assignment, labels, and mode. A real
+// WhatsApp chat stays in Human mode until someone switches it to Bot, so the
+// reply box is available immediately. Changing mode does not send a WhatsApp
+// message.
+// Do not commit the password, staff passwords, the access token, or the verify
+// token. /privacy, /data-deletion, /icon.png, and /webhook do not use a password.
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -25,6 +36,15 @@ const MAX_REPLY_BODY = 64 * 1024;
 const MAX_OUTBOUND = 4096;
 const WHATSAPP_PHONE_NUMBER_ID = "1441636122374099";
 const WHATSAPP_GRAPH_VERSION = "v27.0";
+const STARTER_LABELS = ["Product question", "Order help", "Payment", "Complaint"];
+const DEFAULT_STAFF = [
+  { id: "staff1", user: "Ironman", name: "Ironman" },
+  { id: "staff2", user: "Aquaman", name: "Aquaman" },
+  { id: "staff3", user: "Wolverine", name: "Wolverine" },
+  { id: "staff4", user: "Hulk", name: "Hulk" }
+];
+const MAX_LABELS = 8;
+const MAX_NOTES = 50;
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -43,7 +63,9 @@ function createServer(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(__dirname, "webhook-data");
   const eventsFile = path.join(dataDir, "events.jsonl");
   const repliesFile = path.join(dataDir, "replies.jsonl");
+  const stateFile = path.join(dataDir, "inbox-state.json");
   fs.mkdirSync(dataDir, { recursive: true });
+  let stateQueue = Promise.resolve();
 
   function configuredInboxPassword() {
     if (Object.prototype.hasOwnProperty.call(options, "inboxPassword")) {
@@ -65,6 +87,36 @@ function createServer(options = {}) {
     } catch (err) {
       return "";
     }
+  }
+
+  function configuredStaff() {
+    if (Object.prototype.hasOwnProperty.call(options, "staff")) {
+      return normalizeStaffList(options.staff);
+    }
+    return [1, 2, 3, 4].map((n) => staffSlot(n, {
+      user: envValue("STAFF_" + n + "_USER"),
+      password: envValue("STAFF_" + n + "_PASSWORD"),
+      name: envValue("STAFF_" + n + "_NAME")
+    }));
+  }
+
+  function publicStaff() {
+    return configuredStaff().map((member) => ({ id: member.id, name: member.name }));
+  }
+
+  function currentActor(req) {
+    const creds = basicCredentials(req);
+    for (const member of configuredStaff()) {
+      if (!member.password) continue;
+      if (tokenMatches(creds.user, member.user) && tokenMatches(creds.password, member.password)) {
+        return { id: member.id, name: member.name, role: "staff" };
+      }
+    }
+    const owner = configuredInboxPassword();
+    if (owner && tokenMatches(creds.password, owner)) {
+      return { id: "owner", name: "Owner", role: "owner" };
+    }
+    return null;
   }
 
   function configuredAccessToken() {
@@ -153,7 +205,7 @@ function createServer(options = {}) {
     }
 
     const page = normalizePath(pathname);
-    if (page === "/api/messages" || page === "/api/reply" || page === "/index.html") {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat" || page === "/index.html") {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
@@ -161,6 +213,10 @@ function createServer(options = {}) {
     }
     if (page === "/api/reply") {
       handleReply(req, res);
+      return;
+    }
+    if (page === "/api/chat") {
+      handleChatUpdate(req, res);
       return;
     }
     if (page === "/api/messages") {
@@ -266,26 +322,10 @@ function createServer(options = {}) {
       res.end("Method not allowed");
       return;
     }
-    const chunks = [];
-    let size = 0;
-    let rejected = false;
-    req.on("data", (chunk) => {
-      if (rejected) return;
-      size += chunk.length;
-      if (size > MAX_REPLY_BODY) {
-        rejected = true;
-        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-        res.end("Payload too large");
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (rejected || res.headersSent) return;
-      const raw = Buffer.concat(chunks).toString("utf8");
+    const actor = currentActor(req);
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
       Promise.resolve()
-        .then(() => processReply(raw))
+        .then(() => processReply(raw, actor))
         .then((result) => {
           if (!res.headersSent) writeJson(res, result.status, result.body);
         })
@@ -293,15 +333,34 @@ function createServer(options = {}) {
           if (!res.headersSent) writeJson(res, 502, { error: "send_failed" });
         });
     });
-    req.on("error", () => {
-      if (!res.headersSent) {
-        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-        res.end("Bad request");
-      }
+  }
+
+  function handleChatUpdate(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const actor = currentActor(req);
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
+      enqueueState(() => processChatUpdate(raw, actor))
+        .then((result) => {
+          if (!res.headersSent) writeJson(res, result.status, result.body);
+        })
+        .catch(() => {
+          if (!res.headersSent) writeJson(res, 500, { error: "store_failed" });
+        });
     });
   }
 
-  async function processReply(raw) {
+  function enqueueState(fn) {
+    const run = stateQueue.then(fn, fn);
+    stateQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async function processReply(raw, actor) {
+    if (!actor) return { status: 401, body: { error: "unauthorized" } };
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -335,7 +394,14 @@ function createServer(options = {}) {
     };
     const delivered = await deliverWhatsApp(token, payload);
     if (!acceptedWhatsApp(delivered)) return { status: 502, body: { error: "send_failed" } };
-    const record = { sentAt: new Date().toISOString(), phone, text, link };
+    const record = {
+      sentAt: new Date().toISOString(),
+      phone,
+      text,
+      link,
+      staffId: actor.id,
+      staffName: actor.name
+    };
     try {
       fs.appendFileSync(repliesFile, JSON.stringify(record) + "\n");
     } catch (err) {
@@ -372,22 +438,35 @@ function createServer(options = {}) {
   }
 
   function inboxAuthorized(req) {
-    const expected = configuredInboxPassword();
-    if (!expected) return false;
-    return tokenMatches(basicPassword(req), expected);
+    return Boolean(currentActor(req));
   }
 
   function sendMessages(req, res) {
+    const actor = currentActor(req);
     let chats = [];
     let sendingConfigured = false;
+    let state = { chats: {} };
     try {
       sendingConfigured = Boolean(configuredAccessToken());
-      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile));
+      state = loadState();
+      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
     } catch (err) {
-      writeJson(res, 500, { chats: [], sendingConfigured: false });
+      writeJson(res, 500, {
+        chats: [],
+        sendingConfigured: false,
+        me: actor ? publicActor(actor) : null,
+        staff: [],
+        labels: STARTER_LABELS.slice()
+      });
       return;
     }
-    const json = Buffer.from(JSON.stringify({ chats, sendingConfigured }));
+    const json = Buffer.from(JSON.stringify({
+      chats,
+      sendingConfigured,
+      me: actor ? publicActor(actor) : null,
+      staff: publicStaff(),
+      labels: labelCatalog(state)
+    }));
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
@@ -395,6 +474,87 @@ function createServer(options = {}) {
     });
     if (req.method === "HEAD") res.end();
     else res.end(json);
+  }
+
+  function processChatUpdate(raw, actor) {
+    if (!actor) return { status: 401, body: { error: "unauthorized" } };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { status: 400, body: { error: "invalid_chat" } };
+    }
+    const obj = asObject(parsed);
+    if (!obj) return { status: 400, body: { error: "invalid_chat" } };
+    const phone = phoneFromChatId(obj.id);
+    if (!phone) return { status: 400, body: { error: "invalid_chat" } };
+    if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
+    const keys = ["mode", "assignee", "addLabel", "removeLabel"].filter((key) => (
+      Object.prototype.hasOwnProperty.call(obj, key)
+    ));
+    if (keys.length !== 1) return { status: 400, body: { error: "invalid_chat" } };
+
+    const state = loadState();
+    if (state.unreadable) return { status: 500, body: { error: "store_failed" } };
+    const chat = ensureChatState(state, phone);
+    const key = keys[0];
+    if (key === "mode") {
+      const mode = obj.mode === "human" ? "human" : obj.mode === "bot" ? "bot" : "";
+      if (!mode) return { status: 400, body: { error: "invalid_mode" } };
+      if (chat.mode !== mode) {
+        chat.mode = mode;
+        pushNote(chat, mode === "human"
+          ? actor.name + " took over this chat. Bot paused."
+          : "Chat handed back to the bot.");
+      }
+    } else if (key === "assignee") {
+      const assignee = obj.assignee == null ? "" : String(obj.assignee).trim();
+      if (assignee !== "" && !configuredStaff().some((member) => member.id === assignee)) {
+        return { status: 400, body: { error: "invalid_assignee" } };
+      }
+      chat.assignee = assignee;
+    } else if (key === "addLabel") {
+      const label = cleanLabel(obj.addLabel);
+      if (!label) return { status: 400, body: { error: "invalid_label" } };
+      if (!chat.labels.includes(label)) {
+        if (chat.labels.length >= MAX_LABELS) return { status: 400, body: { error: "invalid_label" } };
+        chat.labels.push(label);
+      }
+    } else {
+      const label = cleanLabel(obj.removeLabel);
+      if (!label) return { status: 400, body: { error: "invalid_label" } };
+      chat.labels = chat.labels.filter((item) => item !== label);
+    }
+    saveState(state);
+    return {
+      status: 200,
+      body: { ok: true, mode: chat.mode, assignee: chat.assignee, labels: chat.labels.slice() }
+    };
+  }
+
+  function loadState() {
+    let text;
+    try {
+      text = fs.readFileSync(stateFile, "utf8");
+    } catch (err) {
+      if (err && err.code === "ENOENT") return { chats: {} };
+      return { chats: {}, unreadable: true };
+    }
+    try {
+      const obj = JSON.parse(text);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { chats: {}, unreadable: true };
+      if (!obj.chats || typeof obj.chats !== "object" || Array.isArray(obj.chats)) return { chats: {} };
+      return { chats: obj.chats };
+    } catch (err) {
+      return { chats: {}, unreadable: true };
+    }
+  }
+
+  function saveState(state) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const tmp = path.join(dataDir, ".inbox-state-" + process.pid + ".tmp");
+    fs.writeFileSync(tmp, JSON.stringify({ chats: state.chats }));
+    fs.renameSync(tmp, stateFile);
   }
 
   return server;
@@ -439,20 +599,124 @@ function sendUnauthorized(req, res) {
   else res.end(body);
 }
 
-function basicPassword(req) {
+function readLimitedBody(req, res, limit, onBody) {
+  const chunks = [];
+  let size = 0;
+  let rejected = false;
+  req.on("data", (chunk) => {
+    if (rejected) return;
+    size += chunk.length;
+    if (size > limit) {
+      rejected = true;
+      res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Payload too large");
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on("end", () => {
+    if (rejected || res.headersSent) return;
+    onBody(Buffer.concat(chunks).toString("utf8"));
+  });
+  req.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Bad request");
+    }
+  });
+}
+
+function basicCredentials(req) {
   const header = req.headers.authorization;
-  if (typeof header !== "string") return "";
+  if (typeof header !== "string") return { user: "", password: "" };
   const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header.trim());
-  if (!match) return "";
+  if (!match) return { user: "", password: "" };
   let decoded = "";
   try {
     decoded = Buffer.from(match[1], "base64").toString("utf8");
   } catch (err) {
-    return "";
+    return { user: "", password: "" };
   }
   const colon = decoded.indexOf(":");
-  if (colon < 0) return "";
-  return decoded.slice(colon + 1);
+  if (colon < 0) return { user: "", password: "" };
+  return { user: decoded.slice(0, colon), password: decoded.slice(colon + 1) };
+}
+
+function envValue(name) {
+  const fromEnv = process.env[name];
+  return typeof fromEnv === "string" ? fromEnv.trim() : "";
+}
+
+function staffSlot(n, raw) {
+  const defaults = DEFAULT_STAFF[n - 1];
+  const source = raw && typeof raw === "object" ? raw : {};
+  let user = clip(typeof source.user === "string" ? source.user.trim() : "", 64);
+  if (!user || user.includes(":")) user = defaults.user;
+  const password = typeof source.password === "string" ? source.password.trim() : "";
+  let name = clip(typeof source.name === "string" ? source.name : "", 40);
+  if (!name) name = defaults.name;
+  return { id: defaults.id, user, password, name };
+}
+
+function normalizeStaffList(list) {
+  const byId = new Map();
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const match = /^staff([1-4])$/.exec(String(item.id || ""));
+      if (!match) continue;
+      byId.set("staff" + match[1], item);
+    }
+  }
+  return [1, 2, 3, 4].map((n) => staffSlot(n, byId.get("staff" + n) || {}));
+}
+
+function publicActor(actor) {
+  return { id: actor.id, name: actor.name, role: actor.role };
+}
+
+function cleanLabel(value) {
+  return clip(typeof value === "string" ? value : "", 40);
+}
+
+function labelCatalog(state) {
+  const extra = [];
+  const chats = state && state.chats && typeof state.chats === "object" ? state.chats : {};
+  for (const phone of Object.keys(chats)) {
+    const labels = chats[phone] && Array.isArray(chats[phone].labels) ? chats[phone].labels : [];
+    for (const label of labels) {
+      const clean = cleanLabel(label);
+      if (clean && STARTER_LABELS.indexOf(clean) === -1 && extra.indexOf(clean) === -1) extra.push(clean);
+    }
+  }
+  extra.sort((a, b) => a.localeCompare(b));
+  return STARTER_LABELS.concat(extra);
+}
+
+function ensureChatState(state, phone) {
+  const current = state.chats[phone];
+  const chat = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+  chat.mode = chat.mode === "bot" ? "bot" : "human";
+  chat.assignee = typeof chat.assignee === "string" ? chat.assignee : "";
+  const labels = [];
+  if (Array.isArray(chat.labels)) {
+    for (const label of chat.labels) {
+      const clean = cleanLabel(label);
+      if (clean && labels.indexOf(clean) === -1) labels.push(clean);
+    }
+  }
+  chat.labels = labels;
+  chat.notes = Array.isArray(chat.notes) ? chat.notes : [];
+  state.chats[phone] = chat;
+  return chat;
+}
+
+function pushNote(chat, text) {
+  const clean = clip(text, 200);
+  if (!clean) return;
+  chat.notes.push({ t: Date.now(), text: clean });
+  if (chat.notes.length > MAX_NOTES) chat.notes = chat.notes.slice(-MAX_NOTES);
 }
 
 function tokenMatches(provided, expected) {
@@ -464,7 +728,7 @@ function tokenMatches(provided, expected) {
   return crypto.timingSafeEqual(left, right);
 }
 
-function buildChats(lines, replyLines) {
+function buildChats(lines, replyLines, state, staff) {
   const names = new Map();
   const messages = [];
   const seen = new Set();
@@ -509,16 +773,20 @@ function buildChats(lines, replyLines) {
         t: item.t
       };
       if (item.link) out.link = true;
+      if (item.staffId) out.staffId = item.staffId;
+      if (item.staffName) out.staffName = item.staffName;
       return out;
     });
     visible.sort((a, b) => a.t - b.t);
-    chats.push({
+    const chat = {
       id: "wa:" + phone,
       name: names.get(phone) || formatPhone(phone),
       phone: formatPhone(phone),
       source: "whatsapp",
       messages: visible
-    });
+    };
+    applyChatState(chat, phone, state, staff);
+    chats.push(chat);
   }
   chats.sort((a, b) => b.messages[b.messages.length - 1].t - a.messages[a.messages.length - 1].t);
   return chats;
@@ -529,14 +797,17 @@ function replyItems(lines, inboundByPhone) {
   for (const line of lines || []) {
     const reply = parseReplyLine(line);
     if (!reply || !inboundByPhone.has(reply.phone)) continue;
-    items.push({
+    const item = {
       phone: reply.phone,
       text: reply.text,
       type: "text",
       t: reply.t,
       link: reply.link,
       from: "agent"
-    });
+    };
+    if (reply.staffId) item.staffId = reply.staffId;
+    if (reply.staffName) item.staffName = reply.staffName;
+    items.push(item);
   }
   return items;
 }
@@ -554,12 +825,47 @@ function parseReplyLine(line) {
   const text = clip(obj.text, MAX_OUTBOUND);
   if (!phone || !text) return null;
   const parsed = Date.parse(typeof obj.sentAt === "string" ? obj.sentAt : "");
-  return {
+  const result = {
     phone,
     text,
     link: obj.link === true,
     t: Number.isFinite(parsed) ? parsed : 0
   };
+  const staffId = clip(obj.staffId, 32);
+  const staffName = clip(obj.staffName, 40);
+  if (/^(owner|staff[1-4])$/.test(staffId)) result.staffId = staffId;
+  if (staffName) result.staffName = staffName;
+  return result;
+}
+
+function applyChatState(chat, phone, state, staff) {
+  const members = Array.isArray(staff) ? staff : [];
+  const saved = state && state.chats && state.chats[phone];
+  const record = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  const assignee = typeof record.assignee === "string" && members.some((member) => member.id === record.assignee)
+    ? record.assignee
+    : "";
+  const found = assignee ? members.find((member) => member.id === assignee) : null;
+  const labels = [];
+  if (Array.isArray(record.labels)) {
+    for (const label of record.labels) {
+      const clean = cleanLabel(label);
+      if (clean && labels.indexOf(clean) === -1) labels.push(clean);
+    }
+  }
+  chat.mode = record.mode === "bot" ? "bot" : "human";
+  chat.assignee = assignee;
+  chat.assigneeName = found ? found.name : "";
+  chat.labels = labels;
+  if (Array.isArray(record.notes)) {
+    for (const note of record.notes) {
+      const noteObj = asObject(note);
+      const text = clip(noteObj && noteObj.text, 200);
+      const t = noteObj && Number.isFinite(noteObj.t) ? noteObj.t : 0;
+      if (text) chat.messages.push({ from: "system", text, type: "system", t });
+    }
+    chat.messages.sort((a, b) => a.t - b.t);
+  }
 }
 
 function parseLine(line) {

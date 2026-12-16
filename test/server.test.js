@@ -935,3 +935,436 @@ test("an unset WHATSAPP_ACCESS_TOKEN does not send and webhooks still arrive", (
   assert.equal(out.laterBody, "EVENT_RECEIVED");
   assert.equal(out.replies, false);
 });
+
+const STAFF_PASSWORDS = {
+  staff1: "test-staff-1-secret",
+  staff2: "test-staff-2-secret",
+  staff3: "test-staff-3-secret",
+  staff4: "test-staff-4-secret"
+};
+
+function staffOptions(names) {
+  return [1, 2, 3, 4].map((n) => ({
+    id: "staff" + n,
+    user: "staff" + n,
+    password: STAFF_PASSWORDS["staff" + n],
+    name: names && names[n - 1] ? names[n - 1] : ""
+  }));
+}
+
+test("staff sign-ins are separate and the owner password still opens the inbox", async () => {
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"])
+  }, async (port) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Do you have tulips?");
+    const closed = await req(port, "GET", "/api/messages");
+    assert.equal(closed.status, 401);
+    assert.equal(closed.body.toString("utf8").includes("tulips"), false);
+
+    const wrong = await req(port, "GET", "/api/messages", null, basic("staff2", "wrong-password"));
+    assert.equal(wrong.status, 401);
+    const swapped = await req(port, "GET", "/api/messages", null, basic("staff2", STAFF_PASSWORDS.staff1));
+    assert.equal(swapped.status, 401);
+    const disabledUser = await req(port, "GET", "/api/messages", null, basic("someone", STAFF_PASSWORDS.staff3));
+    assert.equal(disabledUser.status, 401);
+
+    for (const [user, name] of [["staff1", "Hana"], ["staff2", "Rami"], ["staff3", "Noor"], ["staff4", "Lina"]]) {
+      const listed = await req(port, "GET", "/api/messages", null, basic(user, STAFF_PASSWORDS[user]));
+      assert.equal(listed.status, 200, user);
+      const data = JSON.parse(listed.body.toString("utf8"));
+      assert.deepEqual(data.me, { id: user, name, role: "staff" });
+      assert.equal(data.chats[0].messages[0].text, "Do you have tulips?");
+      assert.equal(listed.body.toString("utf8").includes(STAFF_PASSWORDS[user]), false);
+      assert.equal(listed.body.toString("utf8").includes(INBOX_PASSWORD), false);
+    }
+
+    const owner = await req(port, "GET", "/", null, basic("owner-browser", INBOX_PASSWORD));
+    assert.equal(owner.status, 200);
+    const ownerApi = JSON.parse((await req(port, "GET", "/api/messages", null, basic("staff1", INBOX_PASSWORD))).body.toString("utf8"));
+    assert.deepEqual(ownerApi.me, { id: "owner", name: "Owner", role: "owner" });
+    assert.deepEqual(ownerApi.staff.map((member) => member.name), ["Hana", "Rami", "Noor", "Lina"]);
+    assert.deepEqual(ownerApi.labels, ["Product question", "Order help", "Payment", "Complaint"]);
+
+    const privacy = await req(port, "GET", "/privacy");
+    assert.equal(privacy.status, 200);
+    const webhook = await req(port, "POST", "/webhook", waPayload("97455551212", "wamid.NEXT", "Still public"));
+    assert.equal(webhook.status, 200);
+    assert.equal(webhook.body.toString("utf8"), "EVENT_RECEIVED");
+  });
+});
+
+test("replies record the signed-in staff member and stay on the WhatsApp send path", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    whatsappRequest: (info) => {
+      seen.push(info);
+      return acceptedGraph("wamid.STAFF");
+    }
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Need a bouquet");
+    fs.appendFileSync(path.join(dir, "replies.jsonl"), JSON.stringify({
+      sentAt: "2024-03-09T18:00:00.000Z",
+      phone: "97455551212",
+      text: "Older saved reply",
+      link: false
+    }) + "\n");
+    const staffAuth = basic("staff2", STAFF_PASSWORDS.staff2);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "Rami is sending this"
+    }), staffAuth);
+    assert.equal(sent.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, GRAPH_URL);
+    assert.equal(seen[0].payload.to, "+97455551212");
+    assert.deepEqual(seen[0].payload.text, { preview_url: false, body: "Rami is sending this" });
+    assert.equal(JSON.stringify(seen[0]).includes(STAFF_PASSWORDS.staff2), false);
+    assert.equal(JSON.stringify(seen[0]).includes("66635344"), false);
+
+    const ownerSent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "https://pay.example.com/order/sample-2",
+      link: true
+    }), basic("anyone", INBOX_PASSWORD));
+    assert.equal(ownerSent.status, 200);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].payload.text.preview_url, true);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, staffAuth)).body.toString("utf8"));
+    const messages = listed.chats[0].messages;
+    assert.equal(messages[1].from, "agent");
+    assert.equal(messages[1].text, "Older saved reply");
+    assert.equal(messages[1].staffName, undefined);
+    assert.equal(messages[2].staffId, "staff2");
+    assert.equal(messages[2].staffName, "Rami");
+    assert.equal(messages[3].staffId, "owner");
+    assert.equal(messages[3].staffName, "Owner");
+    assert.equal(messages[3].link, true);
+    const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(stored, /"staffId":"staff2"/);
+    assert.match(stored, /"staffName":"Rami"/);
+    assert.match(stored, /"staffId":"owner"/);
+    assert.equal(stored.includes(STAFF_PASSWORDS.staff2), false);
+    assert.equal(stored.includes("unit-test-token"), false);
+    assert.equal(listed.me.name, "Rami");
+  });
+});
+
+test("assignment, labels, and bot or human mode are stored on the server and do not send WhatsApp", async () => {
+  let calls = 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-team-"));
+  const baseOpts = {
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    staff: staffOptions(),
+    whatsappRequest: () => {
+      calls += 1;
+      return acceptedGraph("wamid.NO");
+    }
+  };
+  const first = createServer(baseOpts);
+  const port = await listen(first);
+  try {
+    await seedInbound(port, "97455551212", "wamid.IN", "Where is my order?");
+    const auth = basic("staff1", STAFF_PASSWORDS.staff1);
+    const other = basic("staff4", STAFF_PASSWORDS.staff4);
+    const before = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(before.chats[0].mode, "human");
+    assert.equal(before.chats[0].assignee, "");
+    assert.deepEqual(before.chats[0].labels, []);
+    assert.deepEqual(before.labels, ["Product question", "Order help", "Payment", "Complaint"]);
+
+    const hidden = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", assignee: "staff3" }));
+    assert.equal(hidden.status, 401);
+    assert.equal(calls, 0);
+    const missing = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455559999", assignee: "staff3" }), auth);
+    assert.equal(missing.status, 404);
+    const badAssignee = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", assignee: "owner" }), auth);
+    assert.equal(badAssignee.status, 400);
+    const assigned = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", assignee: "staff3" }), auth);
+    assert.equal(assigned.status, 200);
+    assert.deepEqual(JSON.parse(assigned.body.toString("utf8")).assignee, "staff3");
+
+    for (const label of ["Product question", "Order help", "Payment", "Complaint", "Wedding rush"]) {
+      const added = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", addLabel: label }), other);
+      assert.equal(added.status, 200, label);
+    }
+    const removed = await req(port, "POST", "/api/chat", JSON.stringify({
+      id: "wa:97455551212",
+      removeLabel: "Payment"
+    }), other);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(JSON.parse(removed.body.toString("utf8")).labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
+    const labeled = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(labeled.chats[0].mode, "human");
+    assert.deepEqual(labeled.chats[0].messages.map((m) => m.text), ["Where is my order?"]);
+
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(human.status, 200);
+    const again = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(again.status, 200);
+    const handed = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), other);
+    assert.equal(handed.status, 200);
+    const restored = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(restored.status, 200);
+    assert.equal(JSON.parse(restored.body.toString("utf8")).mode, "human");
+    const handedAgain = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), other);
+    assert.equal(handedAgain.status, 200);
+    assert.equal(calls, 0);
+    assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, other)).body.toString("utf8"));
+    const chat = listed.chats[0];
+    assert.equal(chat.assignee, "staff3");
+    assert.equal(chat.assigneeName, "Wolverine");
+    assert.equal(chat.mode, "bot");
+    assert.deepEqual(chat.labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
+    assert.deepEqual(chat.messages.map((m) => m.text), [
+      "Where is my order?",
+      "Chat handed back to the bot.",
+      "Ironman took over this chat. Bot paused.",
+      "Chat handed back to the bot."
+    ]);
+    assert.deepEqual(chat.messages.slice(1).map((m) => m.from), ["system", "system", "system"]);
+    assert.ok(listed.labels.includes("Wedding rush"));
+    assert.equal(listed.labels.includes("Payment"), true);
+
+    const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(state.chats["97455551212"].assignee, "staff3");
+    assert.equal(state.chats["97455551212"].mode, "bot");
+    assert.equal(JSON.stringify(state).includes(STAFF_PASSWORDS.staff1), false);
+    const leaked = await req(port, "GET", "/webhook-data/inbox-state.json");
+    assert.equal(leaked.status, 404);
+    const method = await req(port, "GET", "/api/chat", null, auth);
+    assert.equal(method.status, 405);
+    const cleared = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", assignee: "" }), auth);
+    assert.equal(cleared.status, 200);
+  } finally {
+    await close(first);
+  }
+
+  const second = createServer(baseOpts);
+  const port2 = await listen(second);
+  try {
+    const listed = JSON.parse((await req(port2, "GET", "/api/messages", null, basic("staff4", STAFF_PASSWORDS.staff4))).body.toString("utf8"));
+    assert.equal(listed.chats[0].assignee, "");
+    assert.equal(listed.chats[0].mode, "bot");
+    assert.deepEqual(listed.chats[0].labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
+    assert.equal(calls, 0);
+  } finally {
+    await close(second);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a human WhatsApp chat can still send a reply after the mode is stored", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    whatsappRequest: (info) => {
+      seen.push(info);
+      return acceptedGraph("wamid.HUMAN");
+    }
+  }, async (port) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
+    const auth = basic("staff4", STAFF_PASSWORDS.staff4);
+    const initial = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(initial.chats[0].mode, "human");
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "Here is the payment link https://pay.example.com/order/sample-3"
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].payload.type, "text");
+    const back = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "bot" }), auth);
+    assert.equal(back.status, 200);
+    assert.equal(seen.length, 1);
+    const paused = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(paused.chats[0].mode, "bot");
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(human.status, 200);
+    assert.equal(seen.length, 1);
+    const pay = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "https://pay.example.com/order/sample-3",
+      link: true
+    }), auth);
+    assert.equal(pay.status, 200);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].payload.text.preview_url, true);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(listed.chats[0].mode, "human");
+    assert.equal(listed.chats[0].messages.some((m) => m.staffName === "Lina" && m.text.startsWith("Here is the payment link")), true);
+  });
+});
+
+test("the inbox page exposes staff, assignment, labels, and the bot switch", async () => {
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const page = (await req(port, "GET", "/", null, basic("inbox", INBOX_PASSWORD))).body.toString("utf8");
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const readme = fs.readFileSync(path.join(__dirname, "../README.md"), "utf8");
+    const example = fs.readFileSync(path.join(__dirname, "../.env.example"), "utf8");
+    assert.match(page, /requires the inbox password/);
+    assert.match(page, /Product question/);
+    assert.match(page, /Order help/);
+    assert.match(page, /Payment/);
+    assert.match(page, /Complaint/);
+    assert.match(page, /id="who"/);
+    assert.match(js, /source === "whatsapp"\) return c\.mode === "bot" \? "bot" : "human"/);
+    assert.match(js, /Signed in as/);
+    assert.match(js, /Ironman/);
+    assert.match(js, /Aquaman/);
+    assert.match(js, /Wolverine/);
+    assert.match(js, /Hulk/);
+    assert.match(js, /\/api\/chat/);
+    assert.match(js, /Assigned to/);
+    assert.match(js, /Handing a chat back to Bot does not send a WhatsApp message/);
+    assert.match(js, /source === "whatsapp"/);
+    assert.doesNotMatch(js, /does not send a reply/);
+    assert.doesNotMatch(js, /6663 5344|66635344/);
+    assert.doesNotMatch(page, /6663 5344|66635344/);
+    assert.match(readme, /DATA_DIR/);
+    assert.match(readme, /\/var\/data/);
+    assert.match(readme, /inbox-state\.json/);
+    assert.match(readme, /STAFF_1_PASSWORD/);
+    assert.match(readme, /STAFF_4_NAME/);
+    assert.match(readme, /Ironman, Aquaman, Wolverine, and Hulk/);
+    assert.match(example, /DATA_DIR=/);
+    assert.match(example, /STAFF_1_USER=Ironman/);
+    assert.match(example, /STAFF_2_NAME=Aquaman/);
+    assert.match(example, /STAFF_3_USER=Wolverine/);
+    assert.match(example, /STAFF_4_NAME=Hulk/);
+    assert.match(example, /STAFF_1_PASSWORD=/);
+    assert.doesNotMatch(example, /test-staff|unit-test-token|INBOX_PASSWORD=.+/);
+    assert.equal(example.includes("66635344"), false);
+  });
+});
+
+test("DATA_DIR and staff environment variables configure storage and display names", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-data-"));
+  const dataDir = path.join(dir, "disk");
+  const script = path.join(dir, "run.js");
+  fs.writeFileSync(script, `
+    const fs = require("fs");
+    const path = require("path");
+    const { createServer } = require(${JSON.stringify(path.join(__dirname, "../server"))});
+    const dataDir = ${JSON.stringify(dataDir)};
+    let calls = 0;
+    const server = createServer({
+      tokenFile: ${JSON.stringify(path.join(dir, "no-token"))},
+      verifyToken: "expected-token",
+      allowGraphNetwork: false,
+      whatsappRequest: () => { calls += 1; return { status: 200, body: { messages: [{ id: "wamid.ENV" }] } }; }
+    });
+    server.listen(0, "127.0.0.1", async () => {
+      const base = "http://127.0.0.1:" + server.address().port;
+      const staff = { Authorization: "Basic " + Buffer.from("agent.two:test-staff-2-secret").toString("base64") };
+      const owner = { Authorization: "Basic " + Buffer.from("any:test-only-inbox-password").toString("base64") };
+      const inbound = await fetch(base + "/webhook", {
+        method: "POST",
+        body: JSON.stringify({ messages: [{ from: "97455551212", id: "m-env", timestamp: "1710000000", type: "text", text: { body: "Need roses" } }] })
+      });
+      const denied = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("staff2:test-staff-2-secret").toString("base64") } });
+      const ironman = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("Ironman:test-staff-1-secret").toString("base64") } });
+      const ironBody = await ironman.text();
+      const hulk = await fetch(base + "/api/messages", { headers: { Authorization: "Basic " + Buffer.from("Hulk:test-staff-4-secret").toString("base64") } });
+      const hulkBody = await hulk.text();
+      const me = await fetch(base + "/api/messages", { headers: staff });
+      const meBody = await me.text();
+      const assigned = await fetch(base + "/api/chat", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, staff),
+        body: JSON.stringify({ id: "wa:97455551212", assignee: "staff4" })
+      });
+      const labeled = await fetch(base + "/api/chat", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, owner),
+        body: JSON.stringify({ id: "wa:97455551212", addLabel: "Order help" })
+      });
+      const handed = await fetch(base + "/api/chat", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, staff),
+        body: JSON.stringify({ id: "wa:97455551212", mode: "bot" })
+      });
+      const state = fs.readFileSync(path.join(dataDir, "inbox-state.json"), "utf8");
+      const events = fs.existsSync(path.join(dataDir, "events.jsonl"));
+      const outside = fs.existsSync(path.join(process.cwd(), "webhook-data", "inbox-state.json"));
+      const privacy = await fetch(base + "/privacy");
+      const icon = await fetch(base + "/icon.png");
+      console.log(JSON.stringify({
+        inbound: inbound.status,
+        denied: denied.status,
+        ironman: ironman.status,
+        ironName: JSON.parse(ironBody).me,
+        hulk: hulk.status,
+        hulkName: JSON.parse(hulkBody).me,
+        me: me.status,
+        meName: JSON.parse(meBody).me,
+        staffNames: JSON.parse(meBody).staff.map((member) => member.name),
+        assigned: assigned.status,
+        labeled: labeled.status,
+        handed: handed.status,
+        calls,
+        events,
+        stateHasAssignee: state.includes("staff4"),
+        stateHasLabel: state.includes("Order help"),
+        stateHasSecret: state.includes("test-staff-2-secret"),
+        outside,
+        privacy: privacy.status,
+        icon: icon.status
+      }));
+      server.close();
+    });
+  `);
+  const env = Object.assign({}, process.env);
+  delete env.WEBHOOK_VERIFY_TOKEN;
+  delete env.WHATSAPP_ACCESS_TOKEN;
+  for (const n of [1, 2, 3, 4]) {
+    delete env["STAFF_" + n + "_USER"];
+    delete env["STAFF_" + n + "_PASSWORD"];
+    delete env["STAFF_" + n + "_NAME"];
+  }
+  env.INBOX_PASSWORD = "test-only-inbox-password";
+  env.DATA_DIR = dataDir;
+  env.STAFF_1_PASSWORD = "test-staff-1-secret";
+  env.STAFF_2_USER = "agent.two";
+  env.STAFF_2_PASSWORD = "test-staff-2-secret";
+  env.STAFF_2_NAME = "Rami Saleh";
+  env.STAFF_3_PASSWORD = "test-staff-3-secret";
+  env.STAFF_4_PASSWORD = "test-staff-4-secret";
+  env.STAFF_4_NAME = "Lina Karim";
+  const r = spawnSync(process.execPath, [script], { env, encoding: "utf8" });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.inbound, 200);
+  assert.equal(out.denied, 401);
+  assert.equal(out.ironman, 200);
+  assert.deepEqual(out.ironName, { id: "staff1", name: "Ironman", role: "staff" });
+  assert.equal(out.hulk, 200);
+  assert.deepEqual(out.hulkName, { id: "staff4", name: "Lina Karim", role: "staff" });
+  assert.equal(out.me, 200);
+  assert.deepEqual(out.meName, { id: "staff2", name: "Rami Saleh", role: "staff" });
+  assert.deepEqual(out.staffNames, ["Ironman", "Rami Saleh", "Wolverine", "Lina Karim"]);
+  assert.equal(out.assigned, 200);
+  assert.equal(out.labeled, 200);
+  assert.equal(out.handed, 200);
+  assert.equal(out.calls, 0);
+  assert.equal(out.events, true);
+  assert.equal(out.stateHasAssignee, true);
+  assert.equal(out.stateHasLabel, true);
+  assert.equal(out.stateHasSecret, false);
+  assert.equal(out.outside, false);
+  assert.equal(out.privacy, 200);
+  assert.equal(out.icon, 200);
+});
