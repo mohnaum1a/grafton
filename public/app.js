@@ -54,7 +54,7 @@
   function push(c, from, text, extra) { c.messages.push(Object.assign({ from, text, t: Date.now() }, extra || {})); }
 
   function modeOf(c) {
-    if (c && c.source === "whatsapp") return c.mode === "bot" ? "bot" : "human";
+    if (c && c.source === "whatsapp") return c.mode === "human" ? "human" : "bot";
     return c && c.mode === "human" ? "human" : "bot";
   }
 

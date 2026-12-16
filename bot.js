@@ -1,4 +1,6 @@
-// Automatic WhatsApp replies for chats a person has switched to Bot.
+// Automatic WhatsApp replies. New chats start in Bot. A person can switch a chat to Human.
+// Catalog photos are webp. WhatsApp image messages accept jpeg and png, and this
+// server has no image converter, so arrangements are named in text instead of sent as photos.
 // Pure helpers: no network, no secrets, and no customer records.
 const DEFAULT_MODEL = "gpt-6.1-terra";
 const WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -8,14 +10,25 @@ const INSTAGRAM_URL = "https://www.instagram.com/graftonflowers_qatar/";
 const WEBSITE_LINE = "Would you like to visit " + WEBSITE_URL + " to check the flowers available for delivery today.";
 const WEBSITE_HELP = "If you have trouble purchasing online, then please contact me again with the order image and I will process your order on WhatsApp.";
 const ARABIC_LINE = "Unfortunately, Arabic customer service is currently unavailable at the moment.";
-const PAYMENT_SOON = "The payment link will be sent shortly. Please note that the payment link will be active for 15 minutes. Once the payment is done, the order can be confirmed and preparation of the arrangement can start.";
+const PAYMENT_SOON = "Okay, now that we have all the details with us, I'm just going to send you a payment link over for you to make the payment, and then we can process the order. Please note that the payment link will be active for 15 minutes. Once the payment is done, the order can be confirmed and preparation of the arrangement can start.";
+const NUDGE_DELAY_MS = 60 * 60 * 1000;
+const NUDGE_TEXT = "Hi, it's just been some time. Have you had a chance to look at the website and decide what you like?";
+const SENDS_ARRANGEMENT_PHOTOS = false;
+const OPENERS = [
+  "How can I help you?",
+  "Would you like to order some flowers today?",
+  "Can I help you order some flowers today?",
+  "Can I help you order some flowers and gifts today?",
+  "Would you like to order some flowers and gifts today?",
+  "Can I help you?"
+];
 
 const SYSTEM_PROMPT = [
   "You compare a Grafton Flowers WhatsApp message with the shop catalog.",
   "Every arrangement in the catalog is available. If the customer's photo or request does not match one of them, it is not available. Do not invent stock, sold-out status, prices, or opening hours.",
   "Never write a payment link, checkout URL, order URL, or access token. A person sends the payment link.",
   "Do not say an order is paid, confirmed, delivered, or ready.",
-  "Do not ask for a delivery date. Delivery is today. The shop collects a gift card message, the recipient's mobile number, and a delivery time.",
+  "Do not ask for a delivery date. Before 9 PM Qatar time, delivery is today during business hours. At or after 9 PM, the shop is closed and delivery is from 10 AM tomorrow. The shop asks about a gift card before the recipient mobile number and delivery time.",
   "A complaint, a refund, or a custom arrangement that is not in the catalog must be handed to a person.",
   "Return JSON only with keys action, available, productName, suggestions.",
   "action is reply, handover_complaint, handover_refund, or handover_custom.",
@@ -30,7 +43,9 @@ function emptyOrder() {
     priceQar: null,
     giftCard: null,
     recipient: "",
-    deliveryTime: ""
+    deliveryTime: "",
+    stage: "",
+    waitingPayment: false
   };
 }
 
@@ -52,8 +67,16 @@ function normalizeOrder(raw) {
     priceQar: Number.isFinite(price) && price > 0 && price < 100000 ? Math.round(price) : null,
     giftCard,
     recipient: digitsOnly(src.recipient),
-    deliveryTime: clipText(src.deliveryTime, 40)
+    deliveryTime: clipText(src.deliveryTime, 40),
+    stage: knownStage(src.stage),
+    waitingPayment: src.waitingPayment === true
   };
+}
+
+function knownStage(value) {
+  return value === "greeted" || value === "ask-item" || value === "browsing" || value === "gift-ask" || value === "gift-text" || value === "details"
+    ? value
+    : "";
 }
 
 function safeProductUrl(value) {
@@ -182,9 +205,17 @@ function qatarHour(date) {
 
 function greetingFor(date) {
   const hour = qatarHour(date);
-  if (hour >= 5 && hour < 12) return "Hello and good morning!";
-  if (hour >= 12 && hour < 17) return "Hi, good day!";
-  return "Hello and good evening!";
+  if (hour >= 5 && hour < 12) return "Hello, good morning.";
+  if (hour >= 12 && hour < 17) return "Hello, good afternoon.";
+  return "Hello, good evening.";
+}
+
+function afterClose(date) {
+  return qatarHour(date) >= 21;
+}
+
+function openerIndex(date) {
+  return qatarHour(date) % OPENERS.length;
 }
 
 function urlsIn(text) {
@@ -349,28 +380,42 @@ function askSentence(missing) {
   return sentence;
 }
 
-function askDetailsText(order, introduce, declined) {
-  const lines = [];
-  if (introduce && order.productName) {
-    const price = order.priceQar ? " (QAR " + order.priceQar + ")" : "";
-    lines.push("Okay, sure. " + order.productName + " is available for delivery today" + price + ".");
-  }
-  if (declined) lines.push("Okay, noted.");
-  const missing = missingDetails(order);
-  if (missing.indexOf("time") !== -1) {
-    lines.push("The order will be delivered today.");
-    lines.push("Please note that our standard delivery time is 90 minutes after your order has been confirmed.");
-  }
-  lines.push(askSentence(missing));
-  return lines.join("\n");
+function closedLine(now) {
+  return "We are closed at the moment, but you can place an order now and it can be delivered tomorrow. Delivery starts from 10 AM tomorrow.";
 }
 
-function paymentSoonText(order) {
-  const lines = ["Okay, noted."];
-  if (order.giftCard === "") lines.push("No gift card.");
-  const when = order.deliveryTime ? "The order will be delivered today at " + order.deliveryTime + "." : "The order will be delivered today.";
-  lines.push(when);
-  lines.push(PAYMENT_SOON);
+function deliveryAsk(now, order) {
+  const when = afterClose(now)
+    ? "The order will be attended to from 10 AM tomorrow."
+    : "The order will be delivered today, during business hours.";
+  const missing = [];
+  if (!order.recipient) missing.push("the recipient's mobile number");
+  if (!order.deliveryTime) missing.push("the time you would like it delivered");
+  if (!missing.length) return when;
+  return when + " Kindly share " + joinAnd(missing) + ".";
+}
+
+function asapLine(now) {
+  if (afterClose(now)) return closedLine(now);
+  return "Okay, sure, but we do have a standard delivery time of 90 minutes, but we will try and deliver it as soon as possible.";
+}
+
+function giftAskText(order) {
+  const lines = ["Okay, great, that sounds good."];
+  if (order.productName) {
+    const price = order.priceQar ? " (QAR " + order.priceQar + ")" : "";
+    lines.push(order.productName + " is available" + price + ".");
+  }
+  lines.push("We can process the order for you, but I'd like to get some details to process the order. Would you like to have a gift card message sent across, please?");
+  return lines.join(" ");
+}
+
+function paymentSoonText(order, now) {
+  const lines = [PAYMENT_SOON];
+  if (order.deliveryTime && /as soon as possible/i.test(order.deliveryTime)) lines.push(asapLine(now));
+  else if (afterClose(now)) lines.push("The order will be attended to from 10 AM tomorrow.");
+  else if (order.deliveryTime) lines.push("The order will be delivered today, during business hours, at " + order.deliveryTime + ".");
+  else lines.push("The order will be delivered today, during business hours.");
   return lines.join("\n");
 }
 
@@ -384,12 +429,37 @@ function unavailableText(suggestions) {
   return lines.join("\n");
 }
 
-function welcomeText() {
-  return [
-    "Would you like to order any flowers for delivery today?",
-    WEBSITE_LINE,
-    WEBSITE_HELP
-  ].join("\n");
+function openingBody(now) {
+  const lines = [];
+  if (afterClose(now)) {
+    lines.push(closedLine(now));
+    lines.push("Would you like to visit " + WEBSITE_URL + " to make the purchase?");
+  }
+  lines.push(OPENERS[openerIndex(now)]);
+  return lines.join("\n");
+}
+
+function sampleArrangements(catalog) {
+  const list = (catalog || []).filter((product) => product && product.name);
+  if (list.length <= 3) return list.slice();
+  const sorted = list.slice().sort((a, b) => (a.priceQar || 0) - (b.priceQar || 0));
+  const mid = sorted[Math.floor(sorted.length / 2)];
+  const picked = [];
+  for (const product of [sorted[0], mid, sorted[sorted.length - 1]]) {
+    if (product && !picked.some((item) => item.name === product.name)) picked.push(product);
+  }
+  return picked;
+}
+
+function browseText(products) {
+  const lines = [];
+  if (products.length) {
+    lines.push("These are available: " + products.map(formatProduct).join(", ") + ".");
+    lines.push("Would you like to place an order?");
+  }
+  lines.push("There are a lot more arrangements on the website. Would you like to see some?");
+  lines.push(WEBSITE_URL);
+  return lines.join("\n");
 }
 
 function shopText() {
@@ -406,9 +476,28 @@ function whichText(products) {
 
 function isGreetingOnly(text) {
   const value = String(text || "").trim();
-  if (!value) return false;
-  if (/^(?:hi|hello|hey|good morning|good afternoon|good evening|good day|salam|salaam)[!.\s,]*$/i.test(value)) return true;
-  return /^[\u0600-\u06FF\s!.?,]+$/.test(value) && value.length < 80;
+  if (!value || value.length > 80) return false;
+  if (/\b(?:order|flower|bouquet|available|price|refund|complaint|picture|photo)\b/i.test(value)) return false;
+  if (/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day)|salam|salaam)[!.?\s,]*$/i.test(value)) return true;
+  if (/^(?:hi|hello|hey)[,!.\s]+how(?:'s|s| is) it going[!.?\s]*$/i.test(value)) return true;
+  if (/^how(?:'s|s| is) it going[!.?\s]*$/i.test(value)) return true;
+  return /^[\u0600-\u06FF\s!.?,]+$/.test(value);
+}
+
+function isYes(text) {
+  return /^(?:yes|yeah|yep|yup|sure|ok|okay|please)[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function wantsToBrowse(text) {
+  return /\b(?:what (?:do )?you have|can i see|show me what|see what you have|what(?:'s| is) available|what can i (?:order|get)|catalogue|catalog)\b/i.test(String(text || ""));
+}
+
+function wantsThis(text) {
+  return /\b(?:this is what i want|i want this|i'?ll take this|i will take this|yep this|yes this|this one|i'?d like this|i would like this)\b/i.test(String(text || ""));
+}
+
+function isAsap(text) {
+  return /\b(?:as soon as possible|asap|as soon as you can|right away)\b/i.test(String(text || ""));
 }
 
 function isShopQuestion(text) {
@@ -421,11 +510,36 @@ function applyProduct(order, product) {
   order.priceQar = product.priceQar || null;
 }
 
-function finishOrder(order, input) {
-  if (detailsComplete(order)) {
-    return sendDecision(order, withTone(paymentSoonText(order), input), "human", "Payment", "Waiting for a person to send the payment link. Bot paused.");
+function finishOrder(order, tone) {
+  if (!detailsComplete(order)) return null;
+  order.stage = "details";
+  order.waitingPayment = true;
+  const decision = sendDecision(order, withTone(paymentSoonText(order, tone.now), tone), "human", "Payment", "Waiting for a person to send the payment link. Bot paused.");
+  decision.waitingPayment = true;
+  return decision;
+}
+
+function logisticsReply(order, tone, asap) {
+  const done = finishOrder(order, tone);
+  if (done) return done;
+  const lines = [];
+  if (order.giftCard === "") lines.push("Okay, noted.");
+  if (asap) lines.push(asapLine(tone.now));
+  lines.push(deliveryAsk(tone.now, order));
+  return sendDecision(order, withTone(lines.join("\n"), tone));
+}
+
+function rememberLogistics(order, text) {
+  const declined = giftCardDeclined(text);
+  if (declined) order.giftCard = "";
+  const phone = extractRecipient(text);
+  if (phone) order.recipient = phone;
+  if (isAsap(text)) order.deliveryTime = "as soon as possible";
+  else {
+    const time = extractDeliveryTime(text);
+    if (time) order.deliveryTime = time;
   }
-  return null;
+  return { declined, asap: isAsap(text) };
 }
 
 function sendDecision(order, text, mode, label, note) {
@@ -492,11 +606,16 @@ function applyModelResult(parsed, catalog) {
   return { action: "fallback" };
 }
 
+function startGift(order, tone) {
+  order.stage = "gift-ask";
+  return sendDecision(order, withTone(giftAskText(order), tone));
+}
+
 function resolveTurn(input) {
   const text = typeof input.text === "string" ? input.text : "";
   const tone = {
     firstReply: input.firstReply === true,
-    now: input.now,
+    now: input.now || new Date(),
     arabic: input.arabic === true || hasArabic(text)
   };
   const order = normalizeOrder(input.order);
@@ -511,18 +630,75 @@ function resolveTurn(input) {
   }
   if (isShopQuestion(text)) return sendDecision(order, withTone(shopText(), tone));
 
+  if (order.stage === "gift-text") {
+    if (giftCardDeclined(text)) {
+      order.giftCard = "";
+      order.stage = "details";
+      const remembered = rememberLogistics(order, text);
+      return logisticsReply(order, tone, remembered.asap);
+    }
+    if (isYes(text)) return sendDecision(order, withTone("Kindly type the gift card message.", tone));
+    const card = giftCardFromMessage(text, order) || clipText(text, 500);
+    if (card && !isYes(card)) order.giftCard = card;
+    order.stage = "details";
+    const remembered = rememberLogistics(order, text);
+    return logisticsReply(order, tone, remembered.asap);
+  }
+
+  if (order.stage === "gift-ask" || (order.productName && order.giftCard === null && order.stage !== "details")) {
+    if (giftCardDeclined(text) || (order.stage === "gift-ask" && /\bno\b/i.test(text) && text.length < 40)) {
+      order.giftCard = "";
+      order.stage = "details";
+      const remembered = rememberLogistics(order, text);
+      return logisticsReply(order, tone, remembered.asap);
+    }
+    if (order.stage === "gift-ask" && (isYes(text) || /^(?:yes|yeah|yep|sure)(?:[,.\s]+(?:please|i do|gift card))?[.!\s]*$/i.test(text))) {
+      order.stage = "gift-text";
+      return sendDecision(order, withTone("Kindly type the gift card message.", tone));
+    }
+    if (order.stage === "gift-ask") {
+      const card = giftCardFromMessage(text, order);
+      if (card) {
+        order.giftCard = card;
+        order.stage = "details";
+        const remembered = rememberLogistics(order, text);
+        return logisticsReply(order, tone, remembered.asap);
+      }
+    }
+  }
+
+  if (order.stage === "details" || (order.productName && order.giftCard !== null)) {
+    order.stage = "details";
+    const remembered = rememberLogistics(order, text);
+    if (order.giftCard === null) {
+      const card = giftCardFromMessage(text, order);
+      if (card) order.giftCard = card;
+    }
+    return logisticsReply(order, tone, remembered.asap);
+  }
+
+  if (wantsToBrowse(text) && !input.hasImage) {
+    order.stage = "browsing";
+    return sendDecision(order, withTone(browseText(sampleArrangements(catalog)), tone));
+  }
+
   const named = findNamedProducts(text, catalog);
   if (named.length > 1) return sendDecision(order, withTone(whichText(named), tone));
   const hadProduct = Boolean(order.productName);
   if (named.length === 1) applyProduct(order, named[0]);
   const introduced = named.length === 1 && !hadProduct;
-  const absorbed = absorbDetails(order, text, Boolean(order.productName));
-  const done = finishOrder(order, tone);
-  if (done) return done;
-  if (order.productName) {
-    return sendDecision(order, withTone(askDetailsText(order, introduced, absorbed.declined), tone));
+  if (introduced || (order.productName && (wantsThis(text) || input.hasImage))) {
+    return startGift(order, tone);
   }
-  if (isGreetingOnly(text) && !input.hasImage) return sendDecision(order, withTone(welcomeText(), tone));
+
+  if (!order.productName && isYes(text) && !input.hasImage) {
+    order.stage = "ask-item";
+    return sendDecision(order, withTone("What would you like to order?", tone));
+  }
+  if (isGreetingOnly(text) && !input.hasImage) {
+    order.stage = "greeted";
+    return sendDecision(order, withTone(openingBody(tone.now), tone));
+  }
   if (input.type === "location" || /^Location\b/.test(text)) {
     return sendDecision(order, withTone("Yes, we can deliver to this location.\n" + WEBSITE_LINE, tone));
   }
@@ -535,15 +711,32 @@ function resolveTurn(input) {
   }
   if (applied.action === "available") {
     applyProduct(order, applied.product);
-    absorbDetails(order, text, true);
-    const afterModel = finishOrder(order, tone);
-    if (afterModel) return afterModel;
-    return sendDecision(order, withTone(askDetailsText(order, true, false), tone));
+    return startGift(order, tone);
   }
   if (applied.action === "unavailable") {
+    order.stage = "browsing";
     return sendDecision(order, withTone(unavailableText(applied.suggestions), tone));
   }
-  return sendDecision(order, withTone(welcomeText(), tone));
+  order.stage = order.stage || "greeted";
+  return sendDecision(order, withTone(openingBody(tone.now), tone));
+}
+
+function shouldNudge(chat, now, delayMs) {
+  if (!chat || chat.mode === "human" || chat.waitingPayment) return false;
+  if (chat.nudgeSent) return false;
+  const order = chat.order && typeof chat.order === "object" ? chat.order : null;
+  if (order && order.waitingPayment) return false;
+  if (order && order.productName && order.giftCard !== null && order.recipient && order.deliveryTime) return false;
+  const lastBot = Number(chat.lastBotAt);
+  const lastCustomer = Number(chat.lastCustomerAt);
+  if (!lastBot || !lastCustomer) return false;
+  if (lastCustomer > lastBot) return false;
+  if (!windowOpen(lastCustomer, now)) return false;
+  return now - lastBot >= delayMs;
+}
+
+function nudgeText() {
+  return NUDGE_TEXT;
 }
 
 function parseModelContent(raw) {
@@ -648,6 +841,12 @@ module.exports = {
   detailsComplete,
   missingDetails,
   resolveTurn,
+  shouldNudge,
+  nudgeText,
+  NUDGE_DELAY_MS,
+  NUDGE_TEXT,
+  SENDS_ARRANGEMENT_PHOTOS,
+  OPENERS,
   parseModelContent,
   completionText,
   buildModelRequest,

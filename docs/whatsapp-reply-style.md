@@ -26,15 +26,13 @@ Instagram, when someone asks: https://www.instagram.com/graftonflowers_qatar/
 
 ## Order details
 
-When the customer wants an arrangement that is available, say yes and ask for three things:
+Greet by the time of day in Qatar, then ask if they want to order. If they say yes, ask what they would like. If they ask what is available, name a few arrangements and share https://graftonflowersqatar.com/. Do not send the catalog photos; they are webp files and this inbox does not convert them for WhatsApp.
 
-1. The gift card message. "No need gift card" gets "Okay, noted."
-2. The recipient's mobile number.
-3. The delivery time.
+When they choose an arrangement, ask if they want a gift card message. They can decline. Then ask for the recipient's mobile number and the delivery time. Before 9 PM, delivery is today during business hours. Do not ask for a delivery date. "As soon as possible" still has a standard time of 90 minutes, and the team will try to be faster.
 
-Say the order will be delivered today, and ask what time they want it. Do not ask for a delivery date.
+After 9 PM, say the shop is closed, that they can order now for delivery from 10 AM tomorrow, and share the website. Do not send a message at 7:30 AM.
 
-After those three details, say that the payment link will be sent shortly, that it will be active for 15 minutes, and that once payment is done the order can be confirmed and preparation of the arrangement can start. Do not include a payment link. A staff member sends it.
+After the details are collected, say a payment link is about to be sent, that it is active for 15 minutes, and that preparation starts once payment is done. Do not include a payment link. A person sends it. Do not nudge a chat that is waiting for that link. If some other Bot chat stays quiet for 60 minutes, one nudge is enough.
 
 Do not say "Thank you for the payment." or "Your order is confirmed!" and do not promise a photo of the finished arrangement. That is staff work, after a person has checked the payment.
 

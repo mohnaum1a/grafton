@@ -20,13 +20,15 @@
 // WhatsApp chat stays in Human mode until someone switches it to Bot, so the
 // reply box is available immediately. Changing mode does not send a WhatsApp
 // message.
-// A chat already set to Bot can get an automatic reply to a new customer
-// message. The reply is drafted with the OpenAI API using OPENAI_API_KEY and
-// model gpt-6.1-terra, unless OPENAI_MODEL sets another model. If the key is
-// missing, nothing is sent automatically and manual replies still work. The
-// bot does not send a payment link. Complaints, refunds, and custom requests
-// switch that chat to Human. Free-form replies go out only within 24 hours of
-// the customer's message. This does not send from +974 6663 5344.
+// A new WhatsApp chat starts in Bot mode and can get an automatic reply. A chat
+// already stored as Human stays Human until someone switches it. The reply is
+// drafted with the OpenAI API using OPENAI_API_KEY and model gpt-6.1-terra,
+// unless OPENAI_MODEL sets another model. If the key is missing, nothing is
+// sent automatically and manual replies still work. The bot does not send a
+// payment link. Complaints, refunds, and custom requests switch that chat to
+// Human. Free-form replies go out only within 24 hours of the customer's
+// message. One nudge can follow a quiet hour in Bot mode. This does not send
+// from +974 6663 5344, and it does not send a morning message at 7:30.
 // Do not commit the password, staff passwords, the access token, the verify
 // token, or the OpenAI key. /privacy, /data-deletion, /icon.png, and /webhook
 // do not use a password.
@@ -767,9 +769,18 @@ function createServer(options = {}) {
     return items;
   }
 
+  function nowMs() {
+    if (typeof options.clock === "function") {
+      const value = Number(options.clock());
+      if (Number.isFinite(value)) return value;
+    }
+    return Date.now();
+  }
+
   async function replyIfBot(phone, batch) {
     const state = loadState();
-    if (state.unreadable || !state.chats || !state.chats[phone] || state.chats[phone].mode !== "bot") return;
+    if (state.unreadable || !state.chats) return;
+    if (state.chats[phone] && state.chats[phone].mode === "human") return;
     const ids = batch.map((item) => item.id).filter(Boolean);
     const seen = handledIds(state.chats[phone]);
     if (ids.length && ids.every((id) => seen.has(id))) return;
@@ -783,10 +794,10 @@ function createServer(options = {}) {
       text,
       type: hasImage ? "image" : latest.type,
       hasImage,
-      now: new Date(),
+      now: new Date(nowMs()),
       firstReply: !transcript.some((item) => item.from === "agent"),
       arabic: bot.hasArabic(text),
-      order: state.chats[phone].order,
+      order: state.chats[phone] && state.chats[phone].order,
       catalog: [],
       model: undefined
     };
@@ -795,8 +806,10 @@ function createServer(options = {}) {
       applyBotDecision(state, phone, bot.resolveTurn(input), ids);
       return;
     }
-    if (!bot.windowOpen(messageAt, Date.now())) {
-      rememberHandled(ensureChatState(state, phone), ids);
+    if (!bot.windowOpen(messageAt, nowMs())) {
+      const quiet = ensureChatState(state, phone);
+      quiet.lastCustomerAt = nowMs();
+      rememberHandled(quiet, ids);
       saveState(state);
       return;
     }
@@ -871,10 +884,14 @@ function createServer(options = {}) {
       return;
     }
     const saved = loadState();
-    if (saved.unreadable || !saved.chats[phone]) return;
+    if (saved.unreadable || !saved.chats) return;
     const chat = ensureChatState(saved, phone);
     chat.order = decision.order;
+    chat.lastCustomerAt = nowMs();
+    chat.lastBotAt = nowMs();
+    chat.nudgeSent = false;
     if (decision.mode === "human") chat.mode = "human";
+    if (decision.waitingPayment) chat.waitingPayment = true;
     if (decision.label) addChatLabel(chat, decision.label);
     if (decision.note) pushNote(chat, decision.note);
     rememberHandled(chat, ids);
@@ -883,8 +900,10 @@ function createServer(options = {}) {
 
   function currentBotChat(phone) {
     const state = loadState();
-    if (state.unreadable || !state.chats || !state.chats[phone] || state.chats[phone].mode !== "bot") return null;
-    return state.chats[phone];
+    if (state.unreadable || !state.chats) return null;
+    const chat = state.chats[phone];
+    if (chat && chat.mode === "human") return null;
+    return chat || { mode: "bot" };
   }
 
   function handledIds(chat) {
@@ -908,14 +927,39 @@ function createServer(options = {}) {
   }
 
   function applyBotDecision(state, phone, decision, ids) {
-    if (!state || state.unreadable || !state.chats || !state.chats[phone]) return;
+    if (!state || state.unreadable || !state.chats) return;
     const chat = ensureChatState(state, phone);
+    chat.lastCustomerAt = nowMs();
+    chat.nudgeSent = false;
     if (decision && decision.order) chat.order = decision.order;
     if (decision && (decision.action === "handover" || decision.mode === "human")) chat.mode = "human";
+    if (decision && decision.waitingPayment) chat.waitingPayment = true;
     if (decision && decision.label) addChatLabel(chat, decision.label);
     if (decision && decision.note) pushNote(chat, decision.note);
     rememberHandled(chat, ids);
     saveState(state);
+  }
+
+  async function considerNudges() {
+    await enqueueState(async () => {
+      const state = loadState();
+      if (state.unreadable || !state.chats) return;
+      const now = nowMs();
+      const delay = Number.isFinite(Number(options.nudgeDelayMs)) ? Number(options.nudgeDelayMs) : bot.NUDGE_DELAY_MS;
+      for (const phone of Object.keys(state.chats)) {
+        const chat = state.chats[phone];
+        if (!bot.shouldNudge(chat, now, delay)) continue;
+        if (String(phone).endsWith("66635344")) continue;
+        const text = bot.nudgeText();
+        if (!bot.isSafeBotText(text)) continue;
+        const sent = await sendBotMessage(phone, text);
+        if (!sent.ok) continue;
+        chat.nudgeSent = true;
+        chat.nudgedAt = now;
+        saveState(state);
+        return;
+      }
+    });
   }
 
   function transcriptFor(phone, state) {
@@ -994,6 +1038,65 @@ function createServer(options = {}) {
     }, payload, 20000);
   }
 
+  function migrateExistingChats() {
+    const marker = path.join(dataDir, "mode-default.json");
+    try {
+      if (fs.existsSync(marker)) return;
+    } catch (err) {
+      return;
+    }
+    const state = loadState();
+    if (state.unreadable) return;
+    let changed = false;
+    for (const phone of phonesFromEvents()) {
+      const current = state.chats[phone];
+      if (current && (current.mode === "human" || current.mode === "bot")) continue;
+      const chat = ensureChatState(state, phone);
+      chat.mode = "human";
+      changed = true;
+    }
+    if (changed) saveState(state);
+    try {
+      fs.writeFileSync(marker, JSON.stringify({ keptHuman: true }));
+    } catch (err) {
+      // A missing marker only retries the same preservation. It does not delete chats.
+    }
+  }
+
+  function phonesFromEvents() {
+    const phones = new Set();
+    let raw = "";
+    try {
+      const stat = fs.statSync(eventsFile);
+      if (!stat.isFile() || stat.size <= 0) return phones;
+      const fd = fs.openSync(eventsFile, "r");
+      try {
+        const length = Math.min(stat.size, 32 * 1024 * 1024);
+        const buf = Buffer.alloc(length);
+        fs.readSync(fd, buf, 0, length, 0);
+        raw = buf.toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      return phones;
+    }
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      for (const value of valuesOf(parsed.body)) {
+        if (!Array.isArray(value.messages)) continue;
+        for (const msg of value.messages) {
+          const item = asObject(msg);
+          const phone = phoneDigits(item && item.from);
+          if (phone) phones.add(phone);
+        }
+      }
+    }
+    return phones;
+  }
+
   async function sendBotMessage(phone, text) {
     if (String(phone).endsWith("66635344")) return { ok: false, blocked: true };
     if (!bot.isSafeBotText(text)) return { ok: false, blocked: true };
@@ -1021,6 +1124,14 @@ function createServer(options = {}) {
     }
     return { ok: true };
   }
+
+  migrateExistingChats();
+  const nudgeTimer = setInterval(() => {
+    considerNudges().catch(() => {});
+  }, 60 * 1000);
+  if (typeof nudgeTimer.unref === "function") nudgeTimer.unref();
+  server.on("close", () => clearInterval(nudgeTimer));
+  if (typeof options.attachNudges === "function") options.attachNudges(() => considerNudges());
 
   return server;
 }
@@ -1195,7 +1306,7 @@ function labelCatalog(state) {
 function ensureChatState(state, phone) {
   const current = state.chats[phone];
   const chat = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-  chat.mode = chat.mode === "bot" ? "bot" : "human";
+  if (chat.mode !== "human" && chat.mode !== "bot") chat.mode = "bot";
   chat.assignee = typeof chat.assignee === "string" ? chat.assignee : "";
   const labels = [];
   if (Array.isArray(chat.labels)) {
@@ -1351,7 +1462,7 @@ function applyChatState(chat, phone, state, staff) {
       if (clean && labels.indexOf(clean) === -1) labels.push(clean);
     }
   }
-  chat.mode = record.mode === "bot" ? "bot" : "human";
+  chat.mode = record.mode === "human" ? "human" : "bot";
   chat.assignee = assignee;
   chat.assigneeName = found ? found.name : "";
   chat.labels = labels;

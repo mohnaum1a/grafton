@@ -1101,6 +1101,8 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     inboxPassword: INBOX_PASSWORD,
     accessToken: "unit-test-token",
     staff: staffOptions(),
+    awaitBot: true,
+    allowCatalogNetwork: false,
     whatsappRequest: () => {
       calls += 1;
       return acceptedGraph("wamid.NO");
@@ -1109,11 +1111,11 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
   const first = createServer(baseOpts);
   const port = await listen(first);
   try {
-    await seedInbound(port, "97455551212", "wamid.IN", "Where is my order?");
+    await seedInbound(port, "97455551212", "wamid.IN", "Need roses today");
     const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
     const other = await session(port, "staff4", STAFF_PASSWORDS.staff4);
     const before = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(before.chats[0].mode, "human");
+    assert.equal(before.chats[0].mode, "bot");
     assert.equal(before.chats[0].assignee, "");
     assert.deepEqual(before.chats[0].labels, []);
     assert.deepEqual(before.labels, ["Product question", "Order help", "Payment", "Complaint"]);
@@ -1140,8 +1142,8 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     assert.equal(removed.status, 200);
     assert.deepEqual(JSON.parse(removed.body.toString("utf8")).labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
     const labeled = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(labeled.chats[0].mode, "human");
-    assert.deepEqual(labeled.chats[0].messages.map((m) => m.text), ["Where is my order?"]);
+    assert.equal(labeled.chats[0].mode, "bot");
+    assert.deepEqual(labeled.chats[0].messages.map((m) => m.text), ["Need roses today"]);
 
     const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
     assert.equal(human.status, 200);
@@ -1164,12 +1166,13 @@ test("assignment, labels, and bot or human mode are stored on the server and do 
     assert.equal(chat.mode, "bot");
     assert.deepEqual(chat.labels, ["Product question", "Order help", "Complaint", "Wedding rush"]);
     assert.deepEqual(chat.messages.map((m) => m.text), [
-      "Where is my order?",
+      "Need roses today",
+      "Ironman took over this chat. Bot paused.",
       "Chat handed back to the bot.",
       "Ironman took over this chat. Bot paused.",
       "Chat handed back to the bot."
     ]);
-    assert.deepEqual(chat.messages.slice(1).map((m) => m.from), ["system", "system", "system"]);
+    assert.deepEqual(chat.messages.slice(1).map((m) => m.from), ["system", "system", "system", "system"]);
     assert.ok(listed.labels.includes("Wedding rush"));
     assert.equal(listed.labels.includes("Payment"), true);
 
@@ -1215,7 +1218,10 @@ test("a human WhatsApp chat can still send a reply after the mode is stored", as
     await seedInbound(port, "97455551212", "wamid.IN", "How do I pay?");
     const auth = await session(port, "staff4", STAFF_PASSWORDS.staff4);
     const initial = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
-    assert.equal(initial.chats[0].mode, "human");
+    assert.equal(initial.chats[0].mode, "bot");
+    const taken = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(taken.status, 200);
+    assert.equal(JSON.parse(taken.body.toString("utf8")).mode, "human");
     const sent = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
       text: "Here is the payment link https://pay.example.com/order/sample-3"
@@ -1257,7 +1263,7 @@ test("the inbox page exposes staff, assignment, labels, and the bot switch", asy
     assert.match(page, /Payment/);
     assert.match(page, /Complaint/);
     assert.match(page, /id="who"/);
-    assert.match(js, /source === "whatsapp"\) return c\.mode === "bot" \? "bot" : "human"/);
+    assert.match(js, /source === "whatsapp"\) return c\.mode === "human" \? "human" : "bot"/);
     assert.match(js, /Signed in as/);
     assert.match(js, /Ironman/);
     assert.match(js, /Aquaman/);
@@ -1559,7 +1565,7 @@ test("the bot stays quiet while a chat is in Human mode", async () => {
       ai += 1;
       return modelBody("{\"action\":\"reply\",\"available\":true,\"productName\":\"Pastel\"}");
     }
-  }, async (port) => {
+  }, async (port, dir) => {
     const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.HUMAN", {
       type: "text",
       text: { body: "I would like the Pastel" }
@@ -1567,10 +1573,22 @@ test("the bot stays quiet while a chat is in Human mode", async () => {
     assert.equal(posted.status, 200);
     assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
     assert.equal(ai, 0);
-    assert.equal(wa, 0);
+    assert.equal(wa, 1);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
-    assert.equal(listed.chats[0].mode, "human");
-    assert.deepEqual(listed.chats[0].messages.map((item) => item.from), ["customer"]);
+    assert.equal(listed.chats[0].mode, "bot");
+    assert.deepEqual(listed.chats[0].messages.map((item) => item.from), ["customer", "agent"]);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    saved.chats["97455551212"].mode = "human";
+    fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify(saved));
+    const kept = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.KEEP", {
+      type: "text",
+      text: { body: "I would like the Pearl" }
+    }));
+    assert.equal(kept.status, 200);
+    assert.equal(ai, 0);
+    assert.equal(wa, 1);
+    const after = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    assert.equal(after.chats[0].mode, "human");
   });
 });
 
@@ -1602,12 +1620,6 @@ test("the bot does not send a payment link", async () => {
       }));
     }
   }, async (port, dir) => {
-    const auth = await session(port, "inbox", INBOX_PASSWORD);
-    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.SEED", {
-      type: "text",
-      text: { body: "Hello" }
-    }));
-    await switchBot(port, auth, "97455551212");
     const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.ASK", {
       type: "text",
       text: { body: "Is this arrangement available?" }
@@ -1617,11 +1629,8 @@ test("the bot does not send a payment link", async () => {
     const body = seen[0].payload.text.body;
     assert.equal(seen[0].payload.text.preview_url, false);
     assert.equal(seen[0].url, GRAPH_URL);
-    assert.match(body, /Cruz is available for delivery today \(QAR 340\)/);
-    assert.match(body, /delivered today/);
-    assert.match(body, /gift card message/);
-    assert.match(body, /recipient's mobile number/);
-    assert.match(body, /time/);
+    assert.match(body, /Cruz is available \(QAR 340\)/);
+    assert.match(body, /gift card message sent across/);
     assert.doesNotMatch(body, /pay\.example|checkout|order_id|access=|https?:\/\//i);
     assert.doesNotMatch(body, /\bdate\b/i);
     const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
@@ -1661,8 +1670,6 @@ test("complaints, refunds, and custom requests switch the chat to Human", async 
       ["97455551003", "Can you make a custom bouquet for me", "custom", "Custom request handed to the team. Bot paused."]
     ];
     for (const [phone, text] of cases) {
-      await req(port, "POST", "/webhook", recentPayload(phone, "seed-" + phone, { type: "text", text: { body: "Hello" } }));
-      await switchBot(port, auth, phone);
       const posted = await req(port, "POST", "/webhook", recentPayload(phone, "case-" + phone, { type: "text", text: { body: text } }));
       assert.equal(posted.status, 200, text);
     }
@@ -1779,30 +1786,30 @@ test("collected order details wait for a person and an old message is not answer
       type: "text",
       text: { body: "I would like the Pastel" }
     }));
-    assert.equal(seen.length, 1);
-    assert.match(seen[0], /Pastel is available for delivery today/);
-    assert.match(seen[0], /The order will be delivered today/);
-    assert.match(seen[0], /gift card message/);
-    assert.match(seen[0], /recipient's mobile number/);
-    assert.match(seen[0], /time you would like it delivered/);
-    assert.doesNotMatch(seen[0], /\bdate\b|tomorrow|https?:\/\//i);
+    assert.equal(seen.length, 2);
+    assert.match(seen[0], /good (morning|afternoon|evening)/);
+    assert.match(seen[1], /Pastel is available \(QAR 460\)/);
+    assert.match(seen[1], /gift card message sent across/);
+    assert.doesNotMatch(seen[1], /recipient's mobile number|\bdate\b|https?:\/\//i);
 
     await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARD", {
       type: "text",
       text: { body: "No need gift card" }
     }));
-    assert.match(seen[1], /Okay, noted/);
-    assert.doesNotMatch(seen[1], /https?:\/\//);
+    assert.match(seen[2], /Okay, noted/);
+    assert.match(seen[2], /recipient's mobile number/);
+    assert.match(seen[2], /time you would like it delivered/);
+    assert.doesNotMatch(seen[2], /https?:\/\//);
 
     await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.TIME", {
       type: "text",
       text: { body: "55551212 at 5 pm" }
     }));
-    assert.match(seen[2], /The payment link will be sent shortly/);
-    assert.match(seen[2], /active for 15 minutes/);
-    assert.match(seen[2], /preparation of the arrangement can start/);
-    assert.match(seen[2], /delivered today at 5 pm/);
-    assert.doesNotMatch(seen[2], /https?:\/\/|\bdate\b/i);
+    assert.match(seen[3], /send you a payment link over/);
+    assert.match(seen[3], /active for 15 minutes/);
+    assert.match(seen[3], /preparation of the arrangement can start/);
+    assert.match(seen[3], /during business hours, at 5 pm/);
+    assert.doesNotMatch(seen[3], /https?:\/\/|\bdate\b/i);
 
     const paused = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const chat = paused.chats.find((item) => item.id === "wa:97455551212");
@@ -1815,7 +1822,7 @@ test("collected order details wait for a person and an old message is not answer
       text: { body: "Please send it" }
     }));
     assert.equal(again.status, 200);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 4);
 
     const pay = await req(port, "POST", "/api/reply", JSON.stringify({
       id: "wa:97455551212",
@@ -1842,8 +1849,151 @@ test("collected order details wait for a person and an old message is not answer
     await req(port, "POST", "/webhook", duplicate);
     await req(port, "POST", "/webhook", duplicate);
     assert.equal(seen.length, beforeStale + 1);
-    assert.match(seen[seen.length - 1], /The payment link will be sent shortly/);
+    assert.match(seen[seen.length - 1], /send you a payment link over/);
     assert.doesNotMatch(seen[seen.length - 1], /https?:\/\//);
-    assert.doesNotMatch(seen.slice(0, 3).join("\n"), /pay\.example|66635344|checkout/);
+    assert.doesNotMatch(seen.slice(0, 4).join("\n"), /pay\.example|66635344|checkout/);
   });
+});
+
+test("a browse reply names arrangements in text and an after-hours hello offers tomorrow", async () => {
+  const seen = [];
+  let now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.BROWSE");
+    },
+    openaiRequest: () => {
+      throw new Error("catalog text does not need a model call");
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{
+        from: "97455551212",
+        id: "see",
+        timestamp: String(Math.floor(now / 1000)),
+        type: "text",
+        text: { body: "can I see what you have?" }
+      }]
+    }));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].type, "text");
+    assert.match(seen[0].text.body, /These are available:/);
+    assert.match(seen[0].text.body, /Cruz \(QAR 340\)/);
+    assert.match(seen[0].text.body, /https:\/\/graftonflowersqatar\.com\//);
+    assert.doesNotMatch(seen[0].text.body, /checkout|pay\.example/);
+
+    now = Date.parse("2026-12-16T18:30:00.000Z");
+    await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{
+        from: "97455551313",
+        id: "late",
+        timestamp: String(Math.floor(now / 1000)),
+        type: "text",
+        text: { body: "Hi" }
+      }]
+    }));
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].type, "text");
+    assert.match(seen[1].text.body, /closed at the moment/);
+    assert.match(seen[1].text.body, /10 AM tomorrow/);
+    assert.match(seen[1].text.body, /https:\/\/graftonflowersqatar\.com\//);
+    assert.doesNotMatch(seen[1].text.body, /7:30|7\.30/);
+  });
+});
+
+test("the bot nudges once after 60 minutes and stays quiet in Human mode", async () => {
+  let now = Date.parse("2026-12-16T09:00:00.000Z");
+  const seen = [];
+  let nudge = async () => {};
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    nudgeDelayMs: 60 * 60 * 1000,
+    clock: () => now,
+    attachNudges: (fn) => {
+      nudge = fn;
+    },
+    whatsappRequest: (info) => {
+      seen.push(info.payload.text.body);
+      return acceptedGraph("wamid.NUDGE");
+    },
+    openaiRequest: () => {
+      throw new Error("a greeting does not need a model call");
+    }
+  }, async (port) => {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/webhook", JSON.stringify({
+      messages: [{
+        from: "97455551212",
+        id: "hi",
+        timestamp: String(Math.floor(now / 1000)),
+        type: "text",
+        text: { body: "Hi" }
+      }]
+    }));
+    assert.equal(seen.length, 1);
+    await nudge();
+    assert.equal(seen.length, 1);
+    now += 60 * 60 * 1000;
+    await nudge();
+    assert.equal(seen.length, 2);
+    assert.match(seen[1], /just been some time/);
+    await nudge();
+    assert.equal(seen.length, 2);
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(human.status, 200);
+    now += 60 * 60 * 1000;
+    await nudge();
+    assert.equal(seen.length, 2);
+  });
+});
+
+test("existing chats stay Human and a chat created after startup starts in Bot", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-migrate-"));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: "2026-12-01T10:00:00.000Z",
+    body: JSON.stringify({
+      messages: [{ from: "97455550001", id: "old", timestamp: "1710000000", type: "text", text: { body: "Old chat" } }]
+    })
+  }) + "\n");
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    openaiApiKey: "",
+    allowCatalogNetwork: false,
+    allowGraphNetwork: false,
+    awaitBot: true
+  });
+  const port = await listen(server);
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(state.chats["97455550001"].mode, "human");
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455550002", "new", {
+      type: "text",
+      text: { body: "Hi" }
+    }));
+    assert.equal(posted.status, 200);
+    const auth = await session(port, "owner", INBOX_PASSWORD);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(listed.chats.find((item) => item.id === "wa:97455550001").mode, "human");
+    assert.equal(listed.chats.find((item) => item.id === "wa:97455550002").mode, "bot");
+    assert.equal(fs.existsSync(path.join(dir, "replies.jsonl")), false);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
