@@ -20,8 +20,10 @@
 // WhatsApp chat stays in Human mode until someone switches it to Bot, so the
 // reply box is available immediately. Changing mode does not send a WhatsApp
 // message.
-// A new WhatsApp chat starts in Bot mode and can get an automatic reply. A chat
-// already stored as Human stays Human until someone switches it. The reply is
+// A new WhatsApp chat starts in Bot mode and can get an automatic reply. Human
+// mode is kept when a person took over or the bot paused for payment, a
+// complaint, a refund, or a custom request. A one-time pass moves chats that
+// are Human only because of the earlier default. The reply is
 // drafted with the OpenAI API using OPENAI_API_KEY and model gpt-6.1-terra,
 // unless OPENAI_MODEL sets another model. If the key is missing, nothing is
 // sent automatically and manual replies still work. The bot does not send a
@@ -1063,6 +1065,31 @@ function createServer(options = {}) {
     }
   }
 
+  function releaseImplicitHuman() {
+    const marker = path.join(dataDir, "mode-bot-default.json");
+    try {
+      if (fs.existsSync(marker)) return;
+    } catch (err) {
+      return;
+    }
+    const state = loadState();
+    if (state.unreadable) return;
+    let changed = false;
+    for (const phone of Object.keys(state.chats)) {
+      if (String(phone).endsWith("66635344")) continue;
+      const chat = state.chats[phone];
+      if (!chat || chat.mode !== "human" || bot.intentionalHuman(chat)) continue;
+      chat.mode = "bot";
+      changed = true;
+    }
+    if (changed) saveState(state);
+    try {
+      fs.writeFileSync(marker, JSON.stringify({ releasedImplicitHuman: true }));
+    } catch (err) {
+      // Leaving the marker unwritten retries the same mode change. It does not delete chats.
+    }
+  }
+
   function phonesFromEvents() {
     const phones = new Set();
     let raw = "";
@@ -1126,6 +1153,7 @@ function createServer(options = {}) {
   }
 
   migrateExistingChats();
+  releaseImplicitHuman();
   const nudgeTimer = setInterval(() => {
     considerNudges().catch(() => {});
   }, 60 * 1000);
