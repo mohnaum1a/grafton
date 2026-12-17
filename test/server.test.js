@@ -1846,7 +1846,7 @@ test("collected order details wait for a person and an old message is not answer
       messages: [{
         from: "97455551212",
         id: "wamid.OLD",
-        timestamp: String(Math.floor(Date.now() / 1000) - 48 * 60 * 60),
+        timestamp: String(Math.floor(now / 1000) - 48 * 60 * 60),
         type: "text",
         text: { body: "I would like the Cruz" }
       }]
@@ -2332,5 +2332,96 @@ test("a price question waits for a yes, and the 90 minute line comes before paym
     assert.deepEqual(seen.splice(0), notedReply);
     await send("97455551717", "c3", "55512345, around 6pm");
     assert.deepEqual(seen.splice(0), timedReply);
+  });
+});
+
+test("shadow mode hides suggestions from staff and sends the night notice once", async () => {
+  const seen = [];
+  let now = Date.parse("2026-12-16T09:00:00.000Z");
+  const nightText = "Thank you for contacting us. We are closed at the moment. You can place your order on www.graftonflowersqatar.com for delivery tomorrow between 10 AM and 9 PM. Thank you.";
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    typingIndicator: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.SHADOW");
+    },
+    openaiRequest: () => modelBody(JSON.stringify({
+      messages: ["Hello, good afternoon.", "How can I help you?"]
+    }))
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const denied = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, staff));
+    assert.equal(denied.status, 403);
+    const turned = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(turned.status, 200);
+    assert.deepEqual(JSON.parse(turned.body.toString("utf8")), { enabled: true });
+
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "day-1", {
+      type: "text",
+      text: { body: "Hello" }
+    }, now));
+    assert.equal(seen.some((item) => item && (item.typing_indicator || (item.text && item.text.body))), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    const dayChat = disk.chats["97455551212"];
+    assert.equal(dayChat.mode, "bot");
+    assert.equal(dayChat.order, undefined);
+    assert.equal(dayChat.suggestions[0].customerText, "Hello");
+    assert.equal(dayChat.suggestions[0].action, "send");
+    assert.equal(dayChat.suggestions[0].step, "greeted");
+    assert.deepEqual(dayChat.suggestions[0].messages, ["Hello, good afternoon.", "How can I help you?"]);
+
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    assert.equal(staffView.shadow, undefined);
+    assert.equal(staffView.chats[0].suggestions, undefined);
+    assert.equal(staffView.chats[0].mode, "human");
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    assert.equal(ownerView.shadow.enabled, true);
+    assert.deepEqual(ownerView.chats[0].suggestions[0].messages, ["Hello, good afternoon.", "How can I help you?"]);
+
+    const replied = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "We can help with that."
+    }), staff);
+    assert.equal(replied.status, 200);
+    const exported = JSON.parse((await req(port, "GET", "/api/shadow-export", null, owner)).body.toString("utf8"));
+    assert.equal(exported.rows[0].chatId, "1212");
+    assert.equal(exported.rows[0].customerMessage, "Hello");
+    assert.deepEqual(exported.rows[0].staffReplies, ["We can help with that."]);
+    assert.deepEqual(exported.rows[0].botSuggestions, ["Hello, good afternoon.", "How can I help you?"]);
+    assert.equal(JSON.stringify(exported).includes("97455551212"), false);
+    assert.equal((await req(port, "GET", "/api/shadow-export", null, staff)).status, 403);
+
+    now = Date.parse("2026-12-16T18:50:00.000Z");
+    await req(port, "POST", "/webhook", recentPayload("97455551313", "night-1", {
+      type: "text",
+      text: { body: "Hi" }
+    }, now));
+    now = Date.parse("2026-12-16T21:30:00.000Z");
+    await req(port, "POST", "/webhook", recentPayload("97455551313", "night-2", {
+      type: "text",
+      text: { body: "I want flowers" }
+    }, now));
+    const nightSends = seen.filter((item) => item && item.text && item.text.body === nightText);
+    assert.equal(nightSends.length, 1);
+    assert.equal(nightSends[0].text.preview_url, false);
+    const night = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8")).chats["97455551313"];
+    assert.equal(night.mode, "bot");
+    assert.equal(night.order, undefined);
+    assert.equal(night.suggestions.length, 2);
+    assert.equal(night.shadowNightWindow, "2026-12-16");
+    assert.match(nightText, /tomorrow between 10 AM and 9 PM/);
   });
 });

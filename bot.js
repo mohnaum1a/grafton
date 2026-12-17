@@ -1297,6 +1297,7 @@ module.exports = {
   windowOpen,
   greetingFor,
   afterClose,
+  closedWindowKey,
   comingDelivery,
   containsPaymentLink,
   isSafeBotText,

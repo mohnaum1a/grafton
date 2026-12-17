@@ -57,6 +57,9 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg.link{border:1px dashed #1b7a3a}
 .msg a{color:#0b5cad;word-break:break-all}
 .msg.system{align-self:center;background:#fff8e1;color:#7a5b00;font-size:12px;max-width:80%;text-align:center;box-shadow:none;border-radius:999px;padding:4px 14px}
+.msg.suggestion{align-self:flex-end;background:#f6effa;border:1px dashed #7a1f3d;border-top-right-radius:2px}
+.shadow-box{display:flex;flex-direction:column;gap:6px;padding:8px 16px;border-bottom:1px solid #eee;font-size:12px;color:#52606d}
+.shadow-box label{display:flex;gap:8px;align-items:center}
 .composer{background:#fff;border-top:1px solid #e3ded5;padding:12px 20px;display:flex;flex-direction:column;gap:10px}
 .composer .line{display:flex;gap:8px}
 .composer input,.composer textarea{flex:1;font:inherit;border:1px solid #cfc8bb;border-radius:8px;padding:8px 10px}

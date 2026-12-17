@@ -81,6 +81,7 @@ function createServer(options = {}) {
   const eventsFile = path.join(dataDir, "events.jsonl");
   const repliesFile = path.join(dataDir, "replies.jsonl");
   const stateFile = path.join(dataDir, "inbox-state.json");
+  const shadowFile = path.join(dataDir, "shadow-mode.json");
   const sessionsFile = path.join(dataDir, "sessions.json");
   fs.mkdirSync(dataDir, { recursive: true });
   let stateQueue = Promise.resolve();
@@ -248,11 +249,15 @@ function createServer(options = {}) {
       handleLogout(req, res);
       return;
     }
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat") {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export") {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
       }
+    }
+    if ((page === "/api/shadow" || page === "/api/shadow-export") && (!currentActor(req) || currentActor(req).role !== "owner")) {
+      writeJson(res, 403, { error: "forbidden" });
+      return;
     }
     if (page === "/index.html" && !inboxAuthorized(req)) {
       redirectLogin(res);
@@ -264,6 +269,14 @@ function createServer(options = {}) {
     }
     if (page === "/api/reply") {
       handleReply(req, res);
+      return;
+    }
+    if (page === "/api/shadow") {
+      handleShadow(req, res);
+      return;
+    }
+    if (page === "/api/shadow-export") {
+      handleShadowExport(req, res, url);
       return;
     }
     if (page === "/api/chat") {
@@ -531,13 +544,24 @@ function createServer(options = {}) {
       });
       return;
     }
-    const json = Buffer.from(JSON.stringify({
-      chats,
+    const quiet = shadowQuiet(new Date(nowMs()));
+    const ownerView = actor && actor.role === "owner";
+    const visibleChats = chats.map((chat) => {
+      if (!chat || chat.source !== "whatsapp") return chat;
+      const next = Object.assign({}, chat);
+      if (quiet) next.mode = "human";
+      if (ownerView) next.suggestions = publicSuggestions(phoneFromChatId(chat.id), state);
+      return next;
+    });
+    const body = {
+      chats: visibleChats,
       sendingConfigured,
       me: actor ? publicActor(actor) : null,
       staff: publicStaff(),
       labels: labelCatalog(state)
-    }));
+    };
+    if (ownerView) body.shadow = loadShadow();
+    const json = Buffer.from(JSON.stringify(body));
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
@@ -601,6 +625,145 @@ function createServer(options = {}) {
       status: 200,
       body: { ok: true, mode: chat.mode, assignee: chat.assignee, labels: chat.labels.slice() }
     };
+  }
+
+  function loadShadow() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(shadowFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { enabled: false };
+      return { enabled: parsed.enabled === true };
+    } catch (err) {
+      return { enabled: false };
+    }
+  }
+
+  function saveShadow(next) {
+    const body = { enabled: next.enabled === true };
+    fs.writeFileSync(shadowFile, JSON.stringify(body));
+    return body;
+  }
+
+  function shadowQuiet(now) {
+    void now;
+    return loadShadow().enabled === true;
+  }
+
+  const SHADOW_NIGHT_TEXT = "Thank you for contacting us. We are closed at the moment. You can place your order on www.graftonflowersqatar.com for delivery tomorrow between 10 AM and 9 PM. Thank you.";
+
+  function handleShadow(req, res) {
+    if (req.method === "GET" || req.method === "HEAD") {
+      writeJson(res, 200, loadShadow());
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        writeJson(res, 400, { error: "invalid_shadow" });
+        return;
+      }
+      const obj = asObject(parsed);
+      if (!obj) {
+        writeJson(res, 400, { error: "invalid_shadow" });
+        return;
+      }
+      const current = loadShadow();
+      if (Object.prototype.hasOwnProperty.call(obj, "enabled")) current.enabled = obj.enabled === true;
+      try {
+        writeJson(res, 200, saveShadow(current));
+      } catch (err) {
+        writeJson(res, 500, { error: "store_failed" });
+      }
+    });
+  }
+
+  function handleShadowExport(req, res, url) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    const sinceRaw = url.searchParams.get("since") || "";
+    const sinceMs = sinceRaw ? Date.parse(sinceRaw) : 0;
+    if (sinceRaw && !Number.isFinite(sinceMs)) {
+      writeJson(res, 400, { error: "invalid_since" });
+      return;
+    }
+    try {
+      writeJson(res, 200, { rows: shadowRows(sinceMs) });
+    } catch (err) {
+      writeJson(res, 500, { error: "store_failed" });
+    }
+  }
+
+  function shadowRows(sinceMs) {
+    const state = loadState();
+    const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
+    const rows = [];
+    for (const chat of chats) {
+      const phone = phoneFromChatId(chat.id);
+      if (!phone || phone.endsWith("66635344")) continue;
+      const saved = state.chats && state.chats[phone];
+      const suggestions = saved && Array.isArray(saved.suggestions) ? saved.suggestions : [];
+      const msgs = chat.messages.filter((item) => item.from === "customer" || item.from === "agent");
+      let index = 0;
+      while (index < msgs.length) {
+        if (msgs[index].from !== "customer") {
+          index += 1;
+          continue;
+        }
+        const customerParts = [];
+        const customerT = msgs[index].t;
+        while (index < msgs.length && msgs[index].from === "customer") {
+          customerParts.push(msgs[index].text);
+          index += 1;
+        }
+        const staffReplies = [];
+        const staffTimes = [];
+        while (index < msgs.length && msgs[index].from === "agent") {
+          if (msgs[index].staffId !== "bot") {
+            staffReplies.push(msgs[index].text);
+            staffTimes.push(new Date(msgs[index].t).toISOString());
+          }
+          index += 1;
+        }
+        const customerMessage = customerParts.join("\n");
+        const match = suggestions.find((item) => item && item.customerText === customerMessage);
+        const suggestionT = match && Number.isFinite(match.t) ? match.t : 0;
+        if (customerT < sinceMs && suggestionT < sinceMs) continue;
+        rows.push({
+          chatId: phone.slice(-4),
+          customerMessage,
+          staffReplies,
+          botSuggestions: match && Array.isArray(match.messages) ? match.messages.slice() : [],
+          timestamps: {
+            customer: new Date(customerT).toISOString(),
+            staff: staffTimes,
+            suggestion: match && typeof match.at === "string" ? match.at : ""
+          }
+        });
+      }
+    }
+    return rows;
+  }
+
+  function publicSuggestions(phone, state) {
+    const saved = phone && state.chats && state.chats[phone];
+    const list = saved && Array.isArray(saved.suggestions) ? saved.suggestions : [];
+    return list.map((item) => ({
+      t: item.t,
+      at: item.at,
+      customerText: item.customerText,
+      action: item.action,
+      step: item.step,
+      messages: Array.isArray(item.messages) ? item.messages.slice() : []
+    }));
   }
 
   function loadState() {
@@ -783,7 +946,8 @@ function createServer(options = {}) {
     for (const [phone, batch] of groups) {
       const state = loadState();
       const human = state.chats && state.chats[phone] && state.chats[phone].mode === "human";
-      if (!human && typingIndicator) {
+      const quiet = shadowQuiet(new Date(nowMs()));
+      if (!quiet && !human && typingIndicator) {
         for (const item of batch) {
           if (item.id) await markRead(item.id);
         }
@@ -845,12 +1009,17 @@ function createServer(options = {}) {
   }
 
   async function replyIfBot(phone, batch) {
+    const quiet = shadowQuiet(new Date(nowMs()));
     const state = loadState();
     if (state.unreadable || !state.chats) return;
-    if (state.chats[phone] && state.chats[phone].mode === "human") return;
+    if (!quiet && state.chats[phone] && state.chats[phone].mode === "human") return;
     const ids = batch.map((item) => item.id).filter(Boolean);
-    const seen = handledIds(state.chats[phone]);
-    if (ids.length && ids.every((id) => seen.has(id))) return;
+    if (quiet) {
+      if (suggestionExists(state.chats[phone], ids)) return;
+    } else {
+      const seen = handledIds(state.chats[phone]);
+      if (ids.length && ids.every((id) => seen.has(id))) return;
+    }
 
     const text = batch.map((item) => item.text).filter((item) => item && item !== "Message").join("\n");
     const latest = batch[batch.length - 1] || {};
@@ -870,13 +1039,20 @@ function createServer(options = {}) {
     };
 
     if (bot.blockReason(text)) {
-      applyBotDecision(state, phone, bot.resolveTurn(input), ids);
+      const decision = bot.resolveTurn(input);
+      if (quiet) {
+        await storeShadowSuggestion(phone, ids, text, decision, transcript, []);
+        await maybeShadowNightNotice(phone);
+        return;
+      }
+      applyBotDecision(state, phone, decision, ids);
       return;
     }
     if (!bot.windowOpen(messageAt, nowMs())) {
-      const quiet = ensureChatState(state, phone);
-      quiet.lastCustomerAt = nowMs();
-      rememberHandled(quiet, ids);
+      if (quiet) return;
+      const quietChat = ensureChatState(state, phone);
+      quietChat.lastCustomerAt = nowMs();
+      rememberHandled(quietChat, ids);
       saveState(state);
       return;
     }
@@ -887,7 +1063,7 @@ function createServer(options = {}) {
     } catch (err) {
       catalog = [];
     }
-    const catalogChat = currentBotChat(phone);
+    const catalogChat = quiet ? shadowChat(phone) : currentBotChat(phone);
     if (!catalogChat) return;
     input.catalog = Array.isArray(catalog) ? catalog : [];
     input.order = catalogChat.order;
@@ -896,7 +1072,7 @@ function createServer(options = {}) {
       if (configuredOpenAIKey()) {
         const image = await customerImage(batch);
         input.imageMissing = hasImage && !image;
-        const imageChat = currentBotChat(phone);
+        const imageChat = quiet ? shadowChat(phone) : currentBotChat(phone);
         if (!imageChat) return;
         input.order = imageChat.order;
         try {
@@ -913,12 +1089,24 @@ function createServer(options = {}) {
       } else {
         input.model = null;
       }
-      const modelChat = currentBotChat(phone);
+      const modelChat = quiet ? shadowChat(phone) : currentBotChat(phone);
       if (!modelChat) return;
       input.order = modelChat.order;
       decision = bot.resolveTurn(input);
     }
-    if (!currentBotChat(phone)) return;
+    if (!quiet && !currentBotChat(phone)) return;
+    if (quiet) {
+      let messages = [];
+      let action = decision.action;
+      if (action === "send" && bot.isSafeBotText(decision.text)) {
+        messages = await wordMessages(decision.text, transcript, input.catalog);
+      } else if (action === "send") {
+        action = "handover";
+      }
+      storeShadowSuggestion(phone, ids, text, Object.assign({}, decision, { action }), transcript, messages);
+      await maybeShadowNightNotice(phone);
+      return;
+    }
     if (decision.action === "ignore") {
       const current = loadState();
       rememberHandled(ensureChatState(current, phone), ids);
@@ -1019,7 +1207,58 @@ function createServer(options = {}) {
     saveState(state);
   }
 
+  function shadowChat(phone) {
+    const state = loadState();
+    if (state.unreadable || !state.chats) return null;
+    return state.chats[phone] || { mode: "bot" };
+  }
+
+  function suggestionExists(chat, ids) {
+    const list = chat && Array.isArray(chat.suggestions) ? chat.suggestions : [];
+    if (!ids.length) return false;
+    return ids.every((id) => list.some((item) => Array.isArray(item.messageIds) && item.messageIds.indexOf(id) !== -1));
+  }
+
+  function storeShadowSuggestion(phone, ids, customerText, decision, transcript, messages) {
+    const state = loadState();
+    if (state.unreadable || !state.chats) return;
+    const chat = ensureChatState(state, phone);
+    if (suggestionExists(chat, ids)) return;
+    const order = decision && decision.order;
+    const list = Array.isArray(chat.suggestions) ? chat.suggestions : [];
+    list.push({
+      t: nowMs(),
+      at: new Date(nowMs()).toISOString(),
+      messageIds: ids.slice(),
+      customerText,
+      action: decision && decision.action ? decision.action : "ignore",
+      step: order && order.stage ? order.stage : "",
+      messages: Array.isArray(messages) ? messages.slice(0, 3) : []
+    });
+    chat.suggestions = list.slice(-100);
+    saveState(state);
+    void transcript;
+  }
+
+  async function maybeShadowNightNotice(phone) {
+    const now = new Date(nowMs());
+    if (!loadShadow().enabled || !bot.afterClose(now)) return;
+    const key = bot.closedWindowKey(now);
+    if (!key) return;
+    const state = loadState();
+    const existing = state.chats && state.chats[phone];
+    if (existing && existing.shadowNightWindow === key) return;
+    const sent = await sendBotMessage(phone, SHADOW_NIGHT_TEXT);
+    if (!sent.ok) return;
+    const fresh = loadState();
+    if (fresh.unreadable || !fresh.chats) return;
+    const chat = ensureChatState(fresh, phone);
+    chat.shadowNightWindow = key;
+    saveState(fresh);
+  }
+
   async function considerNudges() {
+    if (shadowQuiet(new Date(nowMs()))) return;
     await enqueueState(async () => {
       const state = loadState();
       if (state.unreadable || !state.chats) return;
