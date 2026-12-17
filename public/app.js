@@ -107,6 +107,15 @@
     }).join("") || '<li class="chat-item static">' + (labelFilter ? "No chats with this label." : filter === "whatsapp" ? "No WhatsApp messages received yet." : "No chats in this filter.") + "</li>";
   }
 
+  function suggestionHtml(c) {
+    if (!me || me.role !== "owner" || !c || !Array.isArray(c.suggestions) || !c.suggestions.length) return "";
+    return c.suggestions.map((item) => {
+      const lines = Array.isArray(item.messages) ? item.messages.filter((line) => line) : [];
+      const text = lines.length ? lines.join("\n\n") : "(no message)";
+      return '<div class="msg suggestion"><div class="who">Bot suggestion (not sent)</div>' + esc(text) + '<div class="time">' + fmt(item.t || Date.now()) + "</div></div>";
+    }).join("");
+  }
+
   function messageHtml(c, m) {
     if (m.from === "system") return '<div class="msg system">' + esc(m.text) + "</div>";
     const who = m.from === "agent" ? (m.staffName || "Agent") : ({ customer: c.name, bot: "Bot" }[m.from] || c.name);
@@ -163,7 +172,7 @@
     html += metaHtml(c);
     if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as ' + esc(me && me.name ? me.name : "a human") + ".</div>";
     else html += '<div class="alert info">The bot is set for this chat. It can reply to a new customer message. It does not send a payment link. Switch to Human to reply or to send the payment link yourself. Handing a chat back to Bot does not send a WhatsApp message.</div>';
-    html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + "</div>";
+    html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + suggestionHtml(c) + "</div>";
     if (!human) {
       html += '<div class="locked">🤖 The bot is handling this chat. It does not send a payment link. Switch to <b>Human</b> to reply or send a payment link.</div>';
     } else {
@@ -383,6 +392,18 @@
     }
     render();
   });
+  async function saveShadow(body) {
+    const r = await fetch("/api/shadow", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (r.ok) await refreshReceived(true);
+  }
+  const shadowEnabled = $("shadowEnabled");
+  if (shadowEnabled) shadowEnabled.addEventListener("change", () => saveShadow({ enabled: shadowEnabled.checked }));
   $("resetBtn").addEventListener("click", () => {
     chats = structuredClone(window.SAMPLE_CHATS);
     if (typeof selected !== "string") {
@@ -418,6 +439,14 @@
       }
       if (Array.isArray(data.labels)) {
         labelCatalog = data.labels.filter((name) => typeof name === "string" && name);
+      }
+      const box = $("shadowBox");
+      if (box) {
+        const owner = data.me && data.me.role === "owner" && data.shadow;
+        box.hidden = !owner;
+        if (owner) {
+          $("shadowEnabled").checked = data.shadow.enabled === true;
+        }
       }
       if (!changed && force !== true) {
         renderWho();
