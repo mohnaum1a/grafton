@@ -60,6 +60,18 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg.agent{align-self:flex-end;background:#d8f3de;border-top-right-radius:2px}
 .msg.link{border:1px dashed #1b7a3a}
 .msg a{color:#0b5cad;word-break:break-all}
+.msg.photo-msg{max-width:min(320px,86%)}
+.msg .photo-link{display:block;margin:2px 0 4px}
+.msg img.photo{display:block;width:100%;max-width:240px;max-height:240px;object-fit:cover;border-radius:8px;background:#f2efe9}
+.msg .photo-caption{margin-top:4px}
+.msg .photo-missing{color:#52606d}
+.attach-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.hint{font-size:12px;color:#7b8794;font-weight:500}
+.photo-preview{display:flex;gap:10px;align-items:center;margin-bottom:8px;padding:8px;border:1px solid #e3ded5;border-radius:10px;background:#faf8f4;max-width:280px}
+.photo-preview[hidden]{display:none}
+.photo-preview img{width:72px;height:72px;object-fit:cover;border-radius:8px;background:#fff}
+.photo-preview-meta{display:flex;flex-direction:column;gap:6px;align-items:flex-start;min-width:0}
+.photo-preview-meta span{font-size:12px;color:#52606d;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .msg.system{align-self:center;background:#fff8e1;color:#7a5b00;font-size:12px;max-width:80%;text-align:center;box-shadow:none;border-radius:999px;padding:4px 14px}
 .msg.suggestion{align-self:flex-end;background:#f6effa;border:1px dashed #7a1f3d;border-top-right-radius:2px}
 .shadow-box{display:flex;flex-direction:column;gap:6px;padding:8px 16px;border-bottom:1px solid #eee;font-size:12px;color:#52606d}
@@ -107,4 +119,23 @@ body.doc-page{display:block;height:auto;background:#f2efe9}
 .doc li+li{margin-top:6px}
 @media (min-width:640px){
   .doc-card{padding:28px 32px 40px}
+}
+.back-chats{display:none}
+@media (max-width:860px){
+  .app{flex-direction:column}
+  .sidebar{width:100%;max-height:none;flex:1;border-right:0}
+  .thread{display:none}
+  body.chat-open .sidebar{display:none}
+  body.chat-open .thread{display:flex;flex:1;width:100%;min-height:0}
+  .back-chats{display:inline-flex}
+  .t-head,.chat-meta,.alert,.locked,.msgs{padding-left:12px;padding-right:12px}
+  .t-head{align-items:flex-start}
+  .composer{padding:10px 12px}
+  .composer .line{flex-wrap:wrap}
+  .composer textarea,.composer input[type="url"]{min-width:0;width:100%}
+  .composer textarea{height:58px}
+  .msg{max-width:88%}
+  .msg.photo-msg{max-width:min(280px,92%)}
+  .msg img.photo{max-height:220px}
+  .sample-banner{font-size:12px}
 }

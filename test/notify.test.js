@@ -68,3 +68,44 @@ test("a later customer message is new, and a trimmed history is not", () => {
   assert.equal(notify.customerCounts(null).size, 0);
   assert.equal(notify.customerCounts([{ id: 1, source: "sample", messages: [{ from: "customer", text: "Hi", t: 1 }] }]).size, 0);
 });
+
+test("a customer photo chimes once, including when the preview url arrives later", () => {
+  const open = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Hello", t: 10 }])
+  ]);
+  const photo = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "image", text: "Image: roses", t: 20 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, photo), true);
+  assert.equal(notify.hasNewCustomerMessage(photo, photo), false);
+
+  const withUrl = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "image", text: "Image: roses", t: 20, image: { url: "/api/media/abc.jpg", caption: "roses" } }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(photo, withUrl), false);
+
+  const bare = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "image", text: "Image: roses", t: 20, image: { url: "/api/media/abc.jpg", caption: "roses" } },
+      { from: "customer", type: "image", text: "Image", t: 30 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(withUrl, bare), true);
+
+  const staffPhoto = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "image", text: "Image: roses", t: 20 },
+      { from: "customer", type: "image", text: "Image", t: 30 },
+      { from: "agent", type: "image", text: "Image: on the way", t: 40, staffName: "Hana" }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(bare, staffPhoto), false);
+});

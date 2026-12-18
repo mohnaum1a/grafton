@@ -10,6 +10,7 @@
   let sendingConfigured = false;
   let replyInFlight = false;
   let chatInFlight = false;
+  let pendingPhoto = null;
   let focusAfter = null;
   let me = null;
   let staffList = [];
@@ -43,11 +44,26 @@
       : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   };
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  function imageCaption(m) {
+    if (!m) return "";
+    if (m.image && typeof m.image.caption === "string") return m.image.caption;
+    const text = typeof m.text === "string" ? m.text : "";
+    if (text === "Image") return "";
+    if (text.indexOf("Image: ") === 0) return text.slice(7);
+    return "";
+  }
+  function safePhotoUrl(url) {
+    return typeof url === "string" && /^\/api\/media\/[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(url) ? url : "";
+  }
   function previewOf(m) {
     if (!m) return "";
     if (m.from === "system") return m.text || "";
     const who = m.from === "agent" && m.staffName ? m.staffName : "";
     const prefix = m.from === "customer" ? "" : (who ? who + ": " : "You: ");
+    if (m.type === "image") {
+      const caption = imageCaption(m);
+      return prefix + (caption ? "📷 " + caption : "📷 Photo");
+    }
     return prefix + (m.link ? "Payment link sent" : (m.text || ""));
   }
   function parseSelected() {
@@ -135,22 +151,41 @@
   function messageHtml(c, m) {
     if (m.from === "system") return '<div class="msg system">' + esc(m.text) + "</div>";
     const who = m.from === "agent" ? (m.staffName || "Agent") : ({ customer: c.name, bot: "Bot" }[m.from] || c.name);
-    const body = m.link ? 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>" : esc(m.text);
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
+    let body;
+    if (m.type === "image") {
+      const caption = imageCaption(m);
+      const url = m.image ? safePhotoUrl(m.image.url) : "";
+      const photo = url
+        ? '<a class="photo-link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" title="View full size"><img class="photo" src="' + esc(url) + '" alt="' + esc(caption || "Photo") + '"></a>'
+        : '<div class="photo-missing">📷 Photo</div>';
+      body = photo + (caption ? '<div class="photo-caption">' + esc(caption) + "</div>" : "");
+    } else if (m.link) {
+      body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
+    } else {
+      body = esc(m.text);
+    }
+    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {
     const off = opts.enabled === false ? " disabled" : "";
     const highlight = opts.highlight ? " highlight" : "";
     const replyErr = opts.replyError ? '<div class="err" id="replyErr"></div>' : "";
+    const attach = opts.attach
+      ? '<div class="attach-row"><input id="photoInput" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden aria-label="Choose a photo"><button type="button" class="ghost small" id="attachPhoto"' + off + ">Attach photo</button><span class=\"hint\">JPEG, PNG, or WebP up to 5 MB</span></div>" +
+        '<div id="photoPreview" class="photo-preview" hidden><img id="photoPreviewImg" alt="Selected photo"><div class="photo-preview-meta"><span id="photoPreviewName"></span><button type="button" class="ghost small" id="removePhoto">Remove</button></div></div>'
+      : "";
+    const placeholder = opts.attach
+      ? "Type a reply, or a caption for a photo (Enter to send, Shift+Enter for a new line)"
+      : "Type a reply (Enter to send, Shift+Enter for a new line)";
     return '<div class="composer">' +
       '<div class="pay-box' + highlight + '"><label for="payUrl">Send manual payment link</label>' +
       '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link, e.g. https://example.com/pay/sample"' + off + '><button class="green" id="sendPay"' + off + ">Send payment link</button></div><div class=\"err\" id=\"payErr\"></div></div>" +
-      "<div><label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"Type a reply (Enter to send, Shift+Enter for a new line)\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
+      "<div>" + attach + "<label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"" + placeholder + "\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
   }
 
   function modeControls(human) {
-    return '<div class="controls"><div class="seg" role="group" aria-label="Chat handler">' +
+    return '<button type="button" class="ghost small back-chats" id="backToList">Chats</button><div class="controls"><div class="seg" role="group" aria-label="Chat handler">' +
       '<button class="bot' + (!human ? " on" : "") + '" data-mode="bot">Bot</button>' +
       '<button class="human' + (human ? " on" : "") + '" data-mode="human">Human</button></div>' +
       (human ? '<button class="ghost" id="handBack">Hand back to bot</button>' : "") + "</div>";
@@ -193,9 +228,10 @@
       html += '<div class="locked">🤖 The bot is handling this chat. It does not send a payment link. Switch to <b>Human</b> to reply or send a payment link.</div>';
     } else {
       if (!sendingConfigured) html += '<div class="locked">Sending is not configured.</div>';
-      html += composerHtml({ enabled: sendingConfigured, replyError: true });
+      html += composerHtml({ enabled: sendingConfigured, replyError: true, attach: true });
     }
     el.innerHTML = html;
+    paintPhotoPreview();
     const ms = $("msgs");
     ms.scrollTop = ms.scrollHeight;
   }
@@ -227,7 +263,14 @@
     btn.title = soundOn ? "Mute the new-message sound" : "Play a sound for new customer messages";
   }
 
-  function render() { renderWho(); renderSound(); renderLabelFilters(); renderList(); renderThread(); }
+  function render() {
+    document.body.classList.toggle("chat-open", Boolean(byId(selected)));
+    renderWho();
+    renderSound();
+    renderLabelFilters();
+    renderList();
+    renderThread();
+  }
 
   function setMode(c, mode) {
     if (!c || c.source === "whatsapp" || c.mode === mode) return;
@@ -249,7 +292,9 @@
   }
 
   function selectChat(id) {
-    selected = /^\d+$/.test(String(id)) ? Number(id) : id;
+    const next = /^\d+$/.test(String(id)) ? Number(id) : id;
+    if (String(next) !== String(selected)) clearPendingPhoto();
+    selected = next;
     const c = byId(selected);
     if (c && c.source !== "whatsapp" && typeof c.unread === "number") c.unread = 0;
     if (c && c.source === "whatsapp") {
@@ -343,10 +388,124 @@
       replyInFlight = false;
     }
   }
+  function imageKind(file) {
+    const type = String(file && file.type || "").toLowerCase();
+    if (type === "image/jpg" || type === "image/jpeg" || type === "image/pjpeg") return "image/jpeg";
+    if (type === "image/png") return "image/png";
+    if (type === "image/webp") return "image/webp";
+    const name = String(file && file.name || "").toLowerCase();
+    if (/\.jpe?g$/.test(name)) return "image/jpeg";
+    if (name.endsWith(".png")) return "image/png";
+    if (name.endsWith(".webp")) return "image/webp";
+    return "";
+  }
+  function clearPendingPhoto() {
+    if (pendingPhoto && pendingPhoto.url) URL.revokeObjectURL(pendingPhoto.url);
+    pendingPhoto = null;
+    const box = $("photoPreview");
+    if (box) box.hidden = true;
+    const img = $("photoPreviewImg");
+    if (img) img.removeAttribute("src");
+    const btn = $("sendReply");
+    if (btn && btn.textContent === "Send photo") btn.textContent = "Send";
+  }
+  function paintPhotoPreview() {
+    const box = $("photoPreview");
+    if (!box || !pendingPhoto) return;
+    box.hidden = false;
+    const img = $("photoPreviewImg");
+    if (img) img.src = pendingPhoto.url;
+    const name = $("photoPreviewName");
+    if (name) name.textContent = pendingPhoto.name || "Photo";
+    const btn = $("sendReply");
+    if (btn) btn.textContent = "Send photo";
+    const ta = $("reply");
+    if (ta && typeof pendingPhoto.caption === "string" && ta.value !== pendingPhoto.caption) ta.value = pendingPhoto.caption;
+  }
+  function onPhotoChosen(file) {
+    if (!file) return;
+    const mime = imageKind(file);
+    if (!mime) {
+      showSendError("replyErr", "Choose a JPEG, PNG, or WebP image.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showSendError("replyErr", "That image is larger than 5 MB.");
+      return;
+    }
+    if (pendingPhoto && pendingPhoto.url) URL.revokeObjectURL(pendingPhoto.url);
+    pendingPhoto = {
+      file,
+      url: URL.createObjectURL(file),
+      mimeType: mime,
+      name: file.name || "Photo",
+      caption: $("reply") ? $("reply").value : ""
+    };
+    showSendError("replyErr", "");
+    paintPhotoPreview();
+  }
+  function readFileBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || "");
+        const comma = raw.indexOf(",");
+        resolve(comma >= 0 ? raw.slice(comma + 1) : raw);
+      };
+      reader.onerror = () => reject(new Error("read"));
+      reader.readAsDataURL(file);
+    });
+  }
+  async function deliverWhatsAppImage(c, photo, caption) {
+    if (!c || c.source !== "whatsapp" || modeOf(c) !== "human" || typeof c.id !== "string" || replyInFlight || !photo) return;
+    if (!sendingConfigured) {
+      showSendError("replyErr", "Sending is not configured.");
+      return;
+    }
+    replyInFlight = true;
+    showSendError("replyErr", "");
+    const button = $("sendReply");
+    if (button) button.disabled = true;
+    try {
+      const data = await readFileBase64(photo.file);
+      const r = await fetch("/api/reply-image", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: c.id, caption: caption, mimeType: photo.mimeType, data: data })
+      });
+      let body = null;
+      try { body = await r.json(); } catch (err) { body = null; }
+      if (r.status === 503 || (body && body.error === "sending_not_configured")) {
+        sendingConfigured = false;
+        render();
+        return;
+      }
+      if (!r.ok) {
+        showSendError("replyErr", body && body.error === "invalid_image"
+          ? "Choose a JPEG, PNG, or WebP image up to 5 MB."
+          : body && body.error === "store_failed"
+            ? "The photo was sent, but it could not be saved in the inbox."
+            : "The photo was not sent.");
+        if (button) button.disabled = false;
+        return;
+      }
+      clearPendingPhoto();
+      focusAfter = "reply";
+      await refreshReceived(true);
+    } catch (err) {
+      showSendError("replyErr", "The photo was not sent.");
+      if (button) button.disabled = false;
+    } finally {
+      replyInFlight = false;
+    }
+  }
   function sendWhatsAppReply(c) {
     const ta = $("reply");
     if (!ta) return;
-    deliverWhatsApp(c, ta.value.trim(), false);
+    if (pendingPhoto) deliverWhatsAppImage(c, pendingPhoto, ta.value.trim());
+    else deliverWhatsApp(c, ta.value.trim(), false);
   }
   function sendWhatsAppPay(c) {
     const input = $("payUrl");
@@ -380,13 +539,23 @@
   }
 
   $("thread").addEventListener("click", (e) => {
-    const c = byId(selected); if (!c) return;
     const t = e.target;
+    if (t.id === "backToList") {
+      selected = null;
+      history.replaceState(null, "", "#");
+      render();
+      return;
+    }
+    const c = byId(selected); if (!c) return;
     if (c.source === "whatsapp") {
       if (t.dataset.mode) updateChat(c, { mode: t.dataset.mode });
       else if (t.id === "handBack") updateChat(c, { mode: "bot" });
       else if (t.id === "sendReply") sendWhatsAppReply(c);
       else if (t.id === "sendPay") sendWhatsAppPay(c);
+      else if (t.id === "attachPhoto") {
+        const input = $("photoInput");
+        if (input && !input.disabled) input.click();
+      } else if (t.id === "removePhoto") clearPendingPhoto();
       else if (t.dataset.removeLabel) updateChat(c, { removeLabel: t.dataset.removeLabel });
       else if (t.id === "addCustomLabel") {
         const input = $("newLabel");
@@ -405,6 +574,14 @@
     if (!c || c.source !== "whatsapp") return;
     if (e.target.id === "assignee") updateChat(c, { assignee: e.target.value });
     else if (e.target.id === "addLabel" && e.target.value) updateChat(c, { addLabel: e.target.value });
+    else if (e.target.id === "photoInput") {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      onPhotoChosen(file);
+    }
+  });
+  $("thread").addEventListener("input", (e) => {
+    if (e.target.id === "reply" && pendingPhoto) pendingPhoto.caption = e.target.value;
   });
   $("thread").addEventListener("keydown", (e) => {
     const c = byId(selected);
