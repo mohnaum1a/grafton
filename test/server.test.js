@@ -1515,7 +1515,14 @@ test("sign-in and sign-out switch accounts and leave webhook and privacy public"
     const challenge = await req(port, "GET", "/webhook?hub.mode=subscribe&hub.verify_token=expected-token&hub.challenge=884422");
     assert.equal(challenge.status, 200);
     assert.equal(challenge.body.toString("utf8"), "884422");
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8")), preserved);
+    const afterWebhook = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    const kept = afterWebhook.chats["97455551212"];
+    assert.equal(kept.mode, preserved.chats["97455551212"].mode);
+    assert.equal(kept.assignee, preserved.chats["97455551212"].assignee);
+    assert.deepEqual(kept.labels, preserved.chats["97455551212"].labels);
+    assert.deepEqual(kept.notes, preserved.chats["97455551212"].notes);
+    assert.equal(kept.unread, 1);
+    assert.deepEqual(kept.seenCustomerIds, ["m-public"]);
   });
 });
 
@@ -2423,5 +2430,246 @@ test("shadow mode hides suggestions from staff and sends the night notice once",
     assert.equal(night.suggestions.length, 2);
     assert.equal(night.shadowNightWindow, "2026-12-16");
     assert.match(nightText, /tomorrow between 10 AM and 9 PM/);
+  });
+});
+
+function listedChat(data, id) {
+  return data.chats.find((chat) => chat.id === id);
+}
+
+function customerPayload(phone, messages) {
+  return JSON.stringify({
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{
+        field: "messages",
+        value: {
+          contacts: [{ profile: { name: "Noura" }, wa_id: phone }],
+          messages
+        }
+      }]
+    }]
+  });
+}
+
+test("customer messages stay unread until a teammate opens the chat", async () => {
+  let calls = 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-unread-"));
+  const baseOpts = {
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    awaitBot: true,
+    allowGraphNetwork: false,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    whatsappRequest: () => {
+      calls += 1;
+      return acceptedGraph("wamid.UNREAD");
+    }
+  };
+  const stamp = Math.floor(Date.now() / 1000) - 60;
+  const textMessage = (id, text, offset) => ({
+    from: "97455551212",
+    id,
+    timestamp: String(stamp + offset),
+    type: "text",
+    text: { body: text }
+  });
+
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: "2024-03-01T00:00:00.000Z",
+    body: JSON.parse(customerPayload("97455551212", [
+      textMessage("wamid.OLD", "Already on the desk", -1000)
+    ]))
+  }) + "\n");
+
+  const first = createServer(baseOpts);
+  const port = await listen(first);
+  try {
+    const hana = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const rami = await session(port, "staff2", STAFF_PASSWORDS.staff2);
+    const before = JSON.parse((await req(port, "GET", "/api/messages", null, hana)).body.toString("utf8"));
+    assert.equal(listedChat(before, "wa:97455551212").unread, 0);
+    assert.deepEqual(listedChat(before, "wa:97455551212").messages.map((m) => m.text), ["Already on the desk"]);
+    assert.equal(JSON.stringify(before).includes("seenCustomerIds"), false);
+    assert.equal(JSON.stringify(before).includes("wamid."), false);
+
+    const batch = customerPayload("97455551212", [
+      textMessage("wamid.A", "Hello", 1),
+      textMessage("wamid.A", "Hello", 1),
+      textMessage("wamid.B", "Are you open?", 2)
+    ]);
+    const posted = await req(port, "POST", "/webhook", batch);
+    assert.equal(posted.status, 200);
+    const again = await req(port, "POST", "/webhook", batch);
+    assert.equal(again.status, 200);
+    const other = await req(port, "POST", "/webhook", customerPayload("97455551313", [{
+      from: "97455551313",
+      id: "wamid.OTHER",
+      timestamp: String(stamp + 3),
+      type: "text",
+      text: { body: "Need roses" }
+    }]));
+    assert.equal(other.status, 200);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, hana)).body.toString("utf8"));
+    const refreshed = JSON.parse((await req(port, "GET", "/api/messages", null, rami)).body.toString("utf8"));
+    const main = listedChat(listed, "wa:97455551212");
+    const second = listedChat(listed, "wa:97455551313");
+    assert.equal(main.unread, 2);
+    assert.equal(second.unread, 1);
+    assert.equal(listedChat(refreshed, "wa:97455551212").unread, 2);
+    assert.equal(main.mode, "bot");
+    assert.deepEqual(main.messages.map((m) => m.text), ["Already on the desk", "Hello", "Are you open?"]);
+    assert.equal(JSON.stringify(listed).includes("seenCustomerIds"), false);
+    assert.equal(JSON.stringify(listed).includes("wamid."), false);
+
+    fs.appendFileSync(path.join(dir, "replies.jsonl"), JSON.stringify({
+      sentAt: new Date().toISOString(),
+      phone: "97455551212",
+      text: "Hana is checking",
+      link: false,
+      staffId: "staff1",
+      staffName: "Hana"
+    }) + "\n");
+    const replied = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "This send is not configured"
+    }), hana);
+    assert.equal(replied.status, 503);
+    const withReply = JSON.parse((await req(port, "GET", "/api/messages", null, hana)).body.toString("utf8"));
+    const repliedChat = listedChat(withReply, "wa:97455551212");
+    assert.equal(repliedChat.unread, 2);
+    assert.equal(repliedChat.messages.some((m) => m.from === "agent" && m.text === "Hana is checking"), true);
+
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), hana);
+    assert.equal(human.status, 200);
+    assert.equal(JSON.parse(human.body.toString("utf8")).unread, 2);
+    const assigned = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", assignee: "staff2" }), hana);
+    assert.equal(assigned.status, 200);
+    assert.equal(JSON.parse(assigned.body.toString("utf8")).unread, 2);
+
+    const system = await req(port, "POST", "/webhook", customerPayload("97455551212", [{
+      from: "97455551212",
+      id: "wamid.SYS",
+      timestamp: String(stamp + 4),
+      type: "system",
+      system: { body: "Customer changed their number" }
+    }]));
+    assert.equal(system.status, 200);
+    const statusOnly = await req(port, "POST", "/webhook", JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ changes: [{ value: { statuses: [{ id: "wamid.A", status: "delivered", recipient_id: "97455551212", timestamp: String(stamp + 5) }] } }] }]
+    }));
+    assert.equal(statusOnly.status, 200);
+
+    const hidden = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true }));
+    assert.equal(hidden.status, 401);
+    const missing = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455559999", read: true }), hana);
+    assert.equal(missing.status, 404);
+    const bad = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: false }), hana);
+    assert.equal(bad.status, 400);
+    const mixed = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true, mode: "bot" }), hana);
+    assert.equal(mixed.status, 400);
+
+    const still = JSON.parse((await req(port, "GET", "/api/messages", null, rami)).body.toString("utf8"));
+    const beforeOpen = listedChat(still, "wa:97455551212");
+    assert.equal(beforeOpen.unread, 2);
+    assert.equal(beforeOpen.mode, "human");
+    assert.equal(beforeOpen.assignee, "staff2");
+    const systemNotes = beforeOpen.messages.filter((m) => m.from === "system").map((m) => m.text);
+
+    const opened = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true }), rami);
+    assert.equal(opened.status, 200);
+    assert.equal(JSON.parse(opened.body.toString("utf8")).unread, 0);
+    const shared = JSON.parse((await req(port, "GET", "/api/messages", null, hana)).body.toString("utf8"));
+    const openedChat = listedChat(shared, "wa:97455551212");
+    assert.equal(openedChat.unread, 0);
+    assert.equal(listedChat(shared, "wa:97455551313").unread, 1);
+    assert.equal(openedChat.mode, "human");
+    assert.deepEqual(openedChat.messages.filter((m) => m.from === "system").map((m) => m.text), systemNotes);
+    assert.equal(calls, 0);
+
+    const replay = await req(port, "POST", "/webhook", batch);
+    assert.equal(replay.status, 200);
+    const followed = await req(port, "POST", "/webhook", customerPayload("97455551212", [
+      textMessage("wamid.C", "Still there", 6)
+    ]));
+    assert.equal(followed.status, 200);
+    const afterFollow = JSON.parse((await req(port, "GET", "/api/messages", null, hana)).body.toString("utf8"));
+    assert.equal(listedChat(afterFollow, "wa:97455551212").unread, 1);
+    assert.equal(listedChat(afterFollow, "wa:97455551212").mode, "human");
+    assert.equal(listedChat(afterFollow, "wa:97455551313").unread, 1);
+
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    assert.equal(disk.chats["97455551212"].seenCustomerIds.includes("wamid.A"), true);
+    assert.equal(disk.chats["97455551212"].seenCustomerIds.includes("wamid.C"), true);
+    assert.equal(JSON.stringify(disk).includes(INBOX_PASSWORD), false);
+    assert.equal(JSON.stringify(disk).includes(STAFF_PASSWORDS.staff1), false);
+    assert.equal(calls, 0);
+  } finally {
+    await close(first);
+  }
+
+  const secondServer = createServer(baseOpts);
+  const port2 = await listen(secondServer);
+  try {
+    const lina = await session(port2, "staff4", STAFF_PASSWORDS.staff4);
+    const kept = JSON.parse((await req(port2, "GET", "/api/messages", null, lina)).body.toString("utf8"));
+    assert.equal(listedChat(kept, "wa:97455551212").unread, 1);
+    assert.equal(listedChat(kept, "wa:97455551313").unread, 1);
+    assert.equal(listedChat(kept, "wa:97455551212").mode, "human");
+    assert.equal(listedChat(kept, "wa:97455551212").assignee, "staff2");
+    const cleared = await req(port2, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true }), lina);
+    assert.equal(cleared.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8")).chats["97455551212"].unread, 0);
+    assert.equal(calls, 0);
+  } finally {
+    await close(secondServer);
+  }
+
+  const third = createServer(baseOpts);
+  const port3 = await listen(third);
+  try {
+    const owner = await session(port3, "owner", INBOX_PASSWORD);
+    const finalList = JSON.parse((await req(port3, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    assert.equal(listedChat(finalList, "wa:97455551212").unread, 0);
+    assert.equal(listedChat(finalList, "wa:97455551313").unread, 1);
+    assert.equal(calls, 0);
+  } finally {
+    await close(third);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the inbox page can mute its own chime and does not open the first chat", async () => {
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const page = (await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8");
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const notifyJs = (await req(port, "GET", "/notify.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(page, /id="soundBtn"/);
+    assert.match(page, /Sound on/);
+    assert.match(page, /src="\/notify.js"/);
+    assert.match(js, /AudioContext/);
+    assert.match(js, /webkitAudioContext/);
+    assert.match(js, /read:\s*true/);
+    assert.match(js, /Select a conversation/);
+    assert.equal((js.match(/selectChat\(/g) || []).length, 2);
+    assert.match(js, /hashchange/);
+    assert.doesNotMatch(js, /hashchange[\s\S]{0,160}selectChat/);
+    assert.doesNotMatch(js, /selectChat\(\s*(?:items|chats|received|visible\(\))\[0\]/);
+    assert.doesNotMatch(js, /\.mp3|\.wav|\.ogg|new Audio\(/);
+    assert.doesNotMatch(notifyJs, /https?:\/\/\S+\.(?:mp3|wav|ogg)/);
+    assert.match(css, /\.chat-item\.unread-chat \.chat-name/);
+    assert.match(css, /\.unread\{/);
   });
 });

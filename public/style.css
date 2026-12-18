@@ -18,7 +18,9 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .chat-item.selected{background:#f6eef1;border-left-color:#7a1f3d}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .chat-name{font-weight:600}
-.chat-time{font-size:11px;color:#7b8794;white-space:nowrap}
+.chat-item.unread-chat .chat-name{font-weight:800}
+.chat-item.unread-chat .chat-prev{color:#1f2933;font-weight:700}
+.chat-time{font-size:11px;color:#7b8794;white-space:nowrap;font-weight:500}
 .chat-prev{color:#52606d;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:2px 0 6px}
 .badges{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .badge{font-size:11px;font-weight:700;border-radius:999px;padding:2px 9px}
@@ -26,7 +28,9 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .badge.human{background:#e3f6e8;color:#1b7a3a}
 .badge.pay{background:#fff1d6;color:#9a5b00}
 .badge.wa{background:#e7f6ee;color:#0f6b4c}
-.unread{background:#7a1f3d;color:#fff;border-radius:999px;min-width:18px;height:18px;font-size:11px;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+.unread{background:#7a1f3d;color:#fff;border-radius:999px;min-width:18px;height:18px;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+.sound-row{display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid #eee}
+#soundBtn[aria-pressed="false"]{color:#7b8794}
 .thread{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
 .empty{margin:auto;color:#7b8794}
 .t-head{background:#fff;border-bottom:1px solid #e3ded5;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}

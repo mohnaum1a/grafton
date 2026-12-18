@@ -29,7 +29,7 @@ Set these in the host environment. Do not commit the password, staff passwords, 
 - `STAFF_1_NAME`, `STAFF_2_NAME`, `STAFF_3_NAME`, `STAFF_4_NAME` — optional display names. Defaults are Ironman, Aquaman, Wolverine, and Hulk.
 - `WHATSAPP_ACCESS_TOKEN` — WhatsApp Cloud API token used to send replies from phone number id `1441636122374099`. If unset, incoming messages still arrive and the inbox says sending is not configured.
 - `WEBHOOK_VERIFY_TOKEN` — Meta webhook verify token. If unset, the server reads `.webhook-verify-token`.
-- `DATA_DIR` — directory for chats, replies, assignments, labels, Bot/Human mode, and staff attribution. See below.
+- `DATA_DIR` — directory for chats, replies, assignments, labels, Bot/Human mode, unread chats, and staff attribution. See below.
 - `OPENAI_API_KEY` — used only when a WhatsApp chat is in Bot mode. If empty, automatic replies stay quiet and the inbox and manual replies still work.
 - `OPENAI_MODEL` — optional. If empty, automatic replies use `gpt-6.1-terra`.
 
@@ -39,7 +39,7 @@ The server writes these files under `DATA_DIR`:
 
 - `events.jsonl` — incoming WhatsApp deliveries
 - `replies.jsonl` — outbound replies, including which person sent each one
-- `inbox-state.json` — assignment, labels, Bot/Human mode, and takeover notes
+- `inbox-state.json` — assignment, labels, Bot/Human mode, takeover notes, and which WhatsApp chats are still unread
 - `sessions.json` — signed-in sessions, so Sign out can end one session without removing chats
 
 If `DATA_DIR` is unset, the directory is `webhook-data` next to `server.js`. That folder is on the app disk. Render replaces that disk on deploy and restart, so the files do not survive there.
@@ -54,6 +54,8 @@ Set `DATA_DIR=/var/data`. The app creates the three files inside that directory.
 
 ## Team inbox
 
+- A new customer WhatsApp message marks that chat unread for the whole team. The chat list shows the unread count and bold text until someone clicks that chat. Opening it marks the chat read for everyone. Another customer message marks it unread again. Staff replies and system messages do not. Loading or refreshing the inbox does not select a chat and does not mark one read. The choice is stored in `inbox-state.json`.
+- After the inbox is open, a new customer message plays a short chime in the browser. Messages already on screen at load, staff replies, and system messages stay quiet. The Sound on / Sound off control above the chat list mutes the chime on that computer. The browser may block sound until the first click or key press in the inbox. The chime is generated on the page and is not downloaded.
 - A signed-in person can assign a real WhatsApp chat to Ironman, Aquaman, Wolverine, or Hulk. The chat list shows that name. Clearing the choice stores Unassigned.
 - Starter labels are Product question, Order help, Payment, and Complaint. A signed-in person can add or remove those, and can add a short custom label. The chat list can be filtered by label.
 - Real WhatsApp chats have the same Bot/Human switch as the sample chats. A newly created chat starts in Bot mode, so the bot greets first. Customer service can switch to Human at any time to reply and send a payment link, then hand the chat back to Bot. The bot also switches a chat to Human for a complaint, a refund, a custom request, or after the order details are collected. On the next start, chats left Human only by the earlier default move to Bot. A deliberate Human pause stays Human. That mode change does not send a WhatsApp message. Bot hides the composer until the chat is Human.
