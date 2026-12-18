@@ -1,0 +1,70 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const notify = require("../public/notify.js");
+
+function chat(id, messages) {
+  return { id, source: "whatsapp", messages };
+}
+
+test("the chime baseline ignores the first snapshot and later non-customer rows", () => {
+  const first = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "agent", text: "We can help", t: 11, staffName: "Hana" },
+      { from: "system", text: "Bot paused.", t: 12 },
+      { from: "customer", type: "system", text: "Number changed", t: 13 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(null, first), false);
+  assert.equal(notify.hasNewCustomerMessage(first, first), false);
+
+  const withStaff = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "agent", text: "We can help", t: 11, staffName: "Hana" },
+      { from: "agent", text: "Sending the link", t: 14, staffId: "staff1" },
+      { from: "system", text: "Chat handed back to the bot.", t: 15 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(first, withStaff), false);
+
+  const anotherSystem = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "system", text: "Number changed", t: 13 },
+      { from: "customer", type: "system", text: "Another notice", t: 16 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(first, anotherSystem), false);
+});
+
+test("a later customer message is new, and a trimmed history is not", () => {
+  const open = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Hello", t: 10 }])
+  ]);
+  const next = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", text: "Are you open?", t: 20 }
+    ]),
+    chat("wa:97455551313", [{ from: "customer", text: "Need roses", t: 21 }])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, next), true);
+  assert.equal(notify.hasNewCustomerMessage(next, next), false);
+
+  const sameTextLater = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", text: "Hello", t: 30 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, sameTextLater), true);
+
+  const trimmed = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Are you open?", t: 20 }])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(next, trimmed), false);
+  assert.equal(notify.hasNewCustomerMessage(undefined, next), false);
+  assert.equal(notify.customerCounts(null).size, 0);
+  assert.equal(notify.customerCounts([{ id: 1, source: "sample", messages: [{ from: "customer", text: "Hi", t: 1 }] }]).size, 0);
+});

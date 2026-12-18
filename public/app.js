@@ -14,6 +14,16 @@
   let me = null;
   let staffList = [];
   let labelCatalog = STARTER_LABELS.slice();
+  const pendingRead = new Set();
+  const SOUND_KEY = "grafton-inbox-sound";
+  let customerBaseline = null;
+  let refreshGen = 0;
+  let soundOn = loadSoundPref();
+  let audioCtx = null;
+  const notify = window.graftonNotify || {
+    customerCounts: function () { return new Map(); },
+    hasNewCustomerMessage: function () { return false; }
+  };
   const paymentLink = /^https?:\/\/\S+\.\S+$/i;
   const $ = (id) => document.getElementById(id);
 
@@ -87,6 +97,11 @@
     ).join("");
   }
 
+  function unreadCount(c) {
+    const n = Number(c && c.unread);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  }
+
   function renderList() {
     const items = visible().filter(inFilter).sort((a, b) => last(b).t - last(a).t);
     $("chatList").innerHTML = items.map((c) => {
@@ -94,7 +109,8 @@
       const wa = c.source === "whatsapp";
       const mode = modeOf(c);
       const labels = wa && Array.isArray(c.labels) ? c.labels : [];
-      return '<li class="chat-item' + (c.id === selected ? " selected" : "") + '" data-id="' + esc(c.id) + '" data-source="' + (wa ? "whatsapp" : "sample") + '">' +
+      const unread = unreadCount(c);
+      return '<li class="chat-item' + (c.id === selected ? " selected" : "") + (unread ? " unread-chat" : "") + '" data-id="' + esc(c.id) + '" data-source="' + (wa ? "whatsapp" : "sample") + '">' +
         '<div class="row"><span class="chat-name">' + esc(c.name) + ' <span class="chat-time">' + esc(c.phone) + '</span></span><span class="chat-time">' + fmt(l.t) + '</span></div>' +
         '<div class="chat-prev">' + esc(previewOf(l)) + '</div>' +
         '<div class="badges">' +
@@ -103,7 +119,7 @@
         (wa ? '<span class="badge assign">' + esc(c.assigneeName || "Unassigned") + "</span>" : "") +
         labels.map((name) => '<span class="badge label">' + esc(name) + "</span>").join("") +
         (!wa && needsHuman(c) ? '<span class="badge pay">Payment stage</span>' : "") +
-        (!wa && c.unread ? '<span class="unread">' + esc(c.unread) + "</span>" : "") + "</div></li>";
+        (unread ? '<span class="unread" title="Unread customer messages">' + esc(unread) + "</span>" : "") + "</div></li>";
     }).join("") || '<li class="chat-item static">' + (labelFilter ? "No chats with this label." : filter === "whatsapp" ? "No WhatsApp messages received yet." : "No chats in this filter.") + "</li>";
   }
 
@@ -203,7 +219,15 @@
     const ms = $("msgs"); ms.scrollTop = ms.scrollHeight;
   }
 
-  function render() { renderWho(); renderLabelFilters(); renderList(); renderThread(); }
+  function renderSound() {
+    const btn = $("soundBtn");
+    if (!btn) return;
+    btn.textContent = soundOn ? "Sound on" : "Sound off";
+    btn.setAttribute("aria-pressed", soundOn ? "true" : "false");
+    btn.title = soundOn ? "Mute the new-message sound" : "Play a sound for new customer messages";
+  }
+
+  function render() { renderWho(); renderSound(); renderLabelFilters(); renderList(); renderThread(); }
 
   function setMode(c, mode) {
     if (!c || c.source === "whatsapp" || c.mode === mode) return;
@@ -227,10 +251,34 @@
   function selectChat(id) {
     selected = /^\d+$/.test(String(id)) ? Number(id) : id;
     const c = byId(selected);
-    if (c && typeof c.unread === "number") c.unread = 0;
+    if (c && c.source !== "whatsapp" && typeof c.unread === "number") c.unread = 0;
+    if (c && c.source === "whatsapp") {
+      pendingRead.add(String(c.id));
+      c.unread = 0;
+      markChatRead(c);
+    }
     history.replaceState(null, "", "#chat=" + encodeURIComponent(selected));
     save();
     render();
+  }
+
+  async function markChatRead(c) {
+    if (!c || c.source !== "whatsapp" || typeof c.id !== "string") return;
+    const id = c.id;
+    try {
+      const r = await fetch("/api/chat", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id, read: true })
+      });
+      pendingRead.delete(String(id));
+      if (!r.ok) return;
+      await refreshReceived();
+    } catch (err) {
+      pendingRead.delete(String(id));
+    }
   }
 
   $("chatList").addEventListener("click", (e) => {
@@ -422,14 +470,21 @@
   }
 
   async function refreshReceived(force) {
+    const gen = ++refreshGen;
     try {
       const r = await fetch("/api/messages", { cache: "no-store", credentials: "same-origin" });
+      if (gen !== refreshGen) return;
       if (r.status === 401) { location.href = "/login"; return; }
       if (!r.ok) return;
       const text = await r.text();
       let data;
       try { data = JSON.parse(text); } catch (err) { return; }
+      if (gen !== refreshGen) return;
       if (!data || !Array.isArray(data.chats)) return;
+      const nextCustomers = notify.customerCounts(data.chats);
+      const playCustomerSound = notify.hasNewCustomerMessage(customerBaseline, nextCustomers);
+      customerBaseline = nextCustomers;
+      if (playCustomerSound) playChime();
       const configured = data.sendingConfigured === true;
       const changed = text !== lastPayload || configured !== sendingConfigured;
       sendingConfigured = configured;
@@ -454,6 +509,9 @@
       }
       lastPayload = text;
       received = data.chats.filter((c) => c && c.source === "whatsapp" && typeof c.id === "string" && Array.isArray(c.messages) && c.messages.length);
+      received.forEach((c) => {
+        if (pendingRead.has(String(c.id))) c.unread = 0;
+      });
       const typing = force !== true && threadBusy();
       if (typing) renderList();
       else render();
@@ -471,6 +529,70 @@
     } catch (e) {}
     location.href = "/login";
   });
+
+  function loadSoundPref() {
+    try { return localStorage.getItem(SOUND_KEY) !== "off"; } catch (e) { return true; }
+  }
+  function saveSoundPref(on) {
+    try { localStorage.setItem(SOUND_KEY, on ? "on" : "off"); } catch (e) {}
+  }
+  function unlockAudio() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return Promise.resolve(false);
+    try {
+      if (!audioCtx) audioCtx = new Ctx();
+    } catch (e) {
+      return Promise.resolve(false);
+    }
+    const pending = audioCtx.state === "suspended" ? audioCtx.resume() : Promise.resolve();
+    return Promise.resolve(pending).then(() => audioCtx.state === "running").catch(() => false);
+  }
+  function startChime() {
+    if (!audioCtx || audioCtx.state !== "running") return;
+    const now = audioCtx.currentTime;
+    const notes = [523.25, 659.25];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const start = now + i * 0.11;
+      osc.type = "sine";
+      osc.frequency.value = notes[i];
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.05, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.36);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(start);
+      osc.stop(start + 0.38);
+    }
+  }
+  function playChime() {
+    if (!soundOn) return;
+    unlockAudio().then((ok) => {
+      if (!ok || !soundOn) return;
+      try { startChime(); } catch (e) {}
+    }).catch(() => {});
+  }
+  function armAudioUnlock() {
+    const once = () => {
+      document.removeEventListener("pointerdown", once, true);
+      document.removeEventListener("keydown", once, true);
+      unlockAudio();
+    };
+    document.addEventListener("pointerdown", once, true);
+    document.addEventListener("keydown", once, true);
+  }
+
+  armAudioUnlock();
+  const soundBtn = $("soundBtn");
+  if (soundBtn) {
+    soundBtn.addEventListener("click", () => {
+      soundOn = !soundOn;
+      saveSoundPref(soundOn);
+      renderSound();
+      if (soundOn) playChime();
+    });
+  }
 
   render();
   refreshReceived();

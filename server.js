@@ -13,13 +13,13 @@
 // WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the inbox
 // says sending is not configured. Replies are stored separately from webhook
 // events and record which signed-in person sent them.
-// Chats, replies, assignments, labels, bot/human mode, and that staff
-// attribution are written under DATA_DIR (default: webhook-data next to this
-// file). Mount a persistent disk at that path on Render or the files are lost
-// on deploy. POST /api/chat updates assignment, labels, and mode. A real
-// WhatsApp chat stays in Human mode until someone switches it to Bot, so the
-// reply box is available immediately. Changing mode does not send a WhatsApp
-// message.
+// Chats, replies, assignments, labels, bot/human mode, unread state, and that
+// staff attribution are written under DATA_DIR (default: webhook-data next to
+// this file). Mount a persistent disk at that path on Render or the files are
+// lost on deploy. POST /api/chat updates assignment, labels, mode, and read
+// state. A new customer message marks that chat unread for the whole team.
+// POST /api/chat with { read: true } marks it read. GET /api/messages does not.
+// Changing mode or read state does not send a WhatsApp message.
 // A new WhatsApp chat starts in Bot mode and can get an automatic reply. Human
 // mode is kept when a person took over or the bot paused for payment, a
 // complaint, a refund, or a custom request. A one-time pass moves chats that
@@ -584,7 +584,7 @@ function createServer(options = {}) {
     const phone = phoneFromChatId(obj.id);
     if (!phone) return { status: 400, body: { error: "invalid_chat" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
-    const keys = ["mode", "assignee", "addLabel", "removeLabel"].filter((key) => (
+    const keys = ["mode", "assignee", "addLabel", "removeLabel", "read"].filter((key) => (
       Object.prototype.hasOwnProperty.call(obj, key)
     ));
     if (keys.length !== 1) return { status: 400, body: { error: "invalid_chat" } };
@@ -615,6 +615,9 @@ function createServer(options = {}) {
         if (chat.labels.length >= MAX_LABELS) return { status: 400, body: { error: "invalid_label" } };
         chat.labels.push(label);
       }
+    } else if (key === "read") {
+      if (obj.read !== true) return { status: 400, body: { error: "invalid_chat" } };
+      chat.unread = 0;
     } else {
       const label = cleanLabel(obj.removeLabel);
       if (!label) return { status: 400, body: { error: "invalid_label" } };
@@ -623,7 +626,13 @@ function createServer(options = {}) {
     saveState(state);
     return {
       status: 200,
-      body: { ok: true, mode: chat.mode, assignee: chat.assignee, labels: chat.labels.slice() }
+      body: {
+        ok: true,
+        mode: chat.mode,
+        assignee: chat.assignee,
+        labels: chat.labels.slice(),
+        unread: chat.unread
+      }
     };
   }
 
@@ -935,8 +944,47 @@ function createServer(options = {}) {
     return promise;
   }
 
+  function recordCustomerUnread(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    const state = loadState();
+    if (state.unreadable || !state.chats) return;
+    const grouped = new Map();
+    for (const item of items) {
+      if (!item || item.type === "system") continue;
+      const phone = item.phone;
+      const id = typeof item.id === "string" ? item.id : "";
+      if (!phone || !id) continue;
+      if (!grouped.has(phone)) grouped.set(phone, []);
+      grouped.get(phone).push(id);
+    }
+    if (!grouped.size) return;
+    let changed = false;
+    for (const [phone, ids] of grouped) {
+      const chat = ensureChatState(state, phone);
+      const seen = chat.seenCustomerIds;
+      const seenSet = new Set(seen);
+      for (const id of ids) {
+        if (seenSet.has(id)) continue;
+        seenSet.add(id);
+        seen.push(id);
+        chat.unread += 1;
+        changed = true;
+      }
+      if (chat.unread > 9999) chat.unread = 9999;
+      if (seen.length > 400) chat.seenCustomerIds = seen.slice(-400);
+    }
+    if (changed) saveState(state);
+  }
+
   async function botOnInbound(body, receivedAt) {
     const items = inboundMessages(body, receivedAt);
+    try {
+      await enqueueState(() => {
+        recordCustomerUnread(items);
+      });
+    } catch (err) {
+      console.error("unread update failed");
+    }
     const groups = new Map();
     for (const item of items) {
       if (!groups.has(item.phone)) groups.set(item.phone, []);
@@ -1709,8 +1757,21 @@ function ensureChatState(state, phone) {
   }
   chat.labels = labels;
   chat.notes = Array.isArray(chat.notes) ? chat.notes : [];
+  chat.unread = normalizeUnread(chat.unread);
+  chat.seenCustomerIds = normalizeSeen(chat.seenCustomerIds);
   state.chats[phone] = chat;
   return chat;
+}
+
+function normalizeUnread(value) {
+  const count = Number(value);
+  if (!Number.isInteger(count) || count <= 0) return 0;
+  return Math.min(count, 9999);
+}
+
+function normalizeSeen(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((id) => typeof id === "string" && id.length > 0 && id.length <= 200).slice(-400);
 }
 
 function pushNote(chat, text) {
@@ -1858,6 +1919,7 @@ function applyChatState(chat, phone, state, staff) {
   chat.assignee = assignee;
   chat.assigneeName = found ? found.name : "";
   chat.labels = labels;
+  chat.unread = normalizeUnread(record.unread);
   if (Array.isArray(record.notes)) {
     for (const note of record.notes) {
       const noteObj = asObject(note);
