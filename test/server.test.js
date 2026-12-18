@@ -2673,3 +2673,563 @@ test("the inbox page can mute its own chime and does not open the first chat", a
     assert.match(css, /\.unread\{/);
   });
 });
+
+const TINY_JPEG = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytPU1dbX2Nna4eLj5OXm5+jp6vHy8/T19vf4+fr/2gAIAQEAAD8A+//Z", "base64");
+const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+const TINY_WEBP = Buffer.from("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA=", "base64");
+
+function imageWebhook(phone, id, image, atMs) {
+  return recentPayload(phone, id, { type: "image", image }, atMs);
+}
+
+function imageReply(id, bytes, mimeType, caption) {
+  const body = { id, mimeType, data: bytes.toString("base64") };
+  if (caption != null) body.caption = caption;
+  return JSON.stringify(body);
+}
+
+test("incoming WhatsApp photos are stored, shown, and served only to a signed-in session", async () => {
+  const fetched = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.BOT"),
+    mediaRequest: ({ mediaId, token }) => {
+      fetched.push({ mediaId, token });
+      if (mediaId === "png-photo") return { mimeType: "image/png", bytes: TINY_PNG };
+      if (mediaId === "webp-photo") return { mimeType: "image/webp", base64: TINY_WEBP.toString("base64") };
+      if (mediaId === "bad-photo") return { mimeType: "image/jpeg", bytes: Buffer.from("not an image!!") };
+      if (mediaId === "boom") throw new Error("meta down");
+      return { mimeType: "image/jpeg", bytes: TINY_JPEG };
+    }
+  }, async (port, dir) => {
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const hidden = await req(port, "POST", "/webhook", imageWebhook("97455551212", "wamid.PHOTO", {
+      id: "MEDIA_ID_SECRET",
+      mime_type: "image/jpeg",
+      caption: "Bouquet photo <script>"
+    }, now));
+    assert.equal(hidden.status, 200);
+    assert.equal(hidden.body.toString("utf8"), "EVENT_RECEIVED");
+
+    const closed = await req(port, "GET", "/api/messages");
+    assert.equal(closed.status, 401);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(chat.unread, 1);
+    const photo = chat.messages.find((item) => item.type === "image");
+    assert.equal(photo.from, "customer");
+    assert.equal(photo.text, "Image: Bouquet photo <script>");
+    assert.equal(photo.image.caption, "Bouquet photo <script>");
+    assert.match(photo.image.url, /^\/api\/media\/[a-f0-9]{32}\.jpg$/);
+    assert.equal(photo.image.mimeType, "image/jpeg");
+    const raw = JSON.stringify(listed);
+    assert.equal(raw.includes("MEDIA_ID_SECRET"), false);
+    assert.equal(raw.includes("unit-test-token"), false);
+    assert.equal(raw.includes("wamid."), false);
+
+    const fileUrl = photo.image.url;
+    const denied = await req(port, "GET", fileUrl);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.body.includes(TINY_JPEG), false);
+    const headDenied = await req(port, "HEAD", fileUrl);
+    assert.equal(headDenied.status, 401);
+    assert.equal(headDenied.body.length, 0);
+    const served = await req(port, "GET", fileUrl, null, auth);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers["content-type"], "image/jpeg");
+    assert.equal(served.headers["x-content-type-options"], "nosniff");
+    assert.match(served.headers["cache-control"], /private/);
+    assert.deepEqual(served.body, TINY_JPEG);
+    const head = await req(port, "HEAD", fileUrl, null, auth);
+    assert.equal(head.status, 200);
+    assert.equal(head.body.length, 0);
+    assert.equal(Number(head.headers["content-length"]), TINY_JPEG.length);
+
+    const again = await req(port, "POST", "/webhook", imageWebhook("97455551212", "wamid.PHOTO", {
+      id: "MEDIA_ID_SECRET",
+      mime_type: "image/jpeg",
+      caption: "Bouquet photo <script>"
+    }, now));
+    assert.equal(again.status, 200);
+    assert.equal(fetched.filter((item) => item.mediaId === "MEDIA_ID_SECRET").length, 1);
+    assert.equal(fetched.every((item) => item.token === "unit-test-token"), true);
+    const once = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(once.chats[0].messages.filter((item) => item.type === "image").length, 1);
+    assert.equal(once.chats[0].unread, 1);
+
+    await req(port, "POST", "/webhook", imageWebhook("97455551212", "wamid.PNG", {
+      id: "png-photo",
+      mime_type: "image/png"
+    }, now + 1000));
+    await req(port, "POST", "/webhook", imageWebhook("97455551212", "wamid.WEBP", {
+      id: "webp-photo",
+      mime_type: "image/webp",
+      caption: "Soft pink"
+    }, now + 2000));
+    const more = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const png = more.chats[0].messages.find((item) => item.image && item.image.mimeType === "image/png");
+    const webp = more.chats[0].messages.find((item) => item.image && item.image.mimeType === "image/webp");
+    assert.match(png.image.url, /\.png$/);
+    assert.equal(png.text, "Image");
+    assert.equal(png.image.caption, "");
+    assert.deepEqual((await req(port, "GET", png.image.url, null, auth)).body, TINY_PNG);
+    assert.match(webp.image.url, /\.webp$/);
+    assert.equal(webp.image.caption, "Soft pink");
+    assert.deepEqual((await req(port, "GET", webp.image.url, null, auth)).body, TINY_WEBP);
+
+    const outside = path.join(dir, "outside.jpg");
+    await req(port, "POST", "/webhook", imageWebhook("97455551313", "wamid.TRAVERSAL", {
+      id: "../outside",
+      mime_type: "image/jpeg",
+      caption: "nope"
+    }, now));
+    await req(port, "POST", "/webhook", imageWebhook("97455551313", "wamid.BAD", {
+      id: "bad-photo",
+      mime_type: "image/jpeg",
+      caption: "still here"
+    }, now));
+    await req(port, "POST", "/webhook", imageWebhook("97455551414", "wamid.BOOM", {
+      id: "boom",
+      mime_type: "image/jpeg"
+    }, now));
+    assert.equal(fs.existsSync(outside), false);
+    const kept = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const broken = kept.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(broken.messages.some((item) => item.text === "Image: nope"), true);
+    assert.equal(broken.messages.some((item) => item.text === "Image: still here" && item.type === "image" && !item.image.url), true);
+    const boom = kept.chats.find((item) => item.id === "wa:97455551414");
+    assert.equal(boom.messages[0].type, "image");
+    assert.equal(boom.messages[0].text, "Image");
+    assert.equal(boom.unread, 1);
+    assert.equal(JSON.stringify(kept).includes("../outside"), false);
+
+    for (const target of [
+      "/api/media",
+      "/api/media/",
+      "/api/media/..%2f..%2foutside.jpg",
+      "/api/media/%2e%2e%2foutside.jpg",
+      "/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg",
+      "/api/media/not-a-file",
+      fileUrl + ".txt"
+    ]) {
+      const probed = await req(port, "GET", target, null, auth);
+      assert.notEqual(probed.status, 200, target);
+      assert.equal(probed.body.includes(TINY_JPEG), false, target);
+    }
+    const slipped = await req(port, "GET", "/api/media/" + path.basename(fileUrl), null, {});
+    assert.equal(slipped.status, 401);
+
+    const mediaRoot = path.join(dir, "media");
+    const names = fs.readdirSync(mediaRoot).filter((name) => !name.startsWith("."));
+    assert.ok(names.every((name) => /^[a-f0-9]{32}\.(jpg|png|webp)$/.test(name)));
+    assert.equal(names.some((name) => name.includes("MEDIA") || name.includes("..")), false);
+  });
+});
+
+test("a photo download from the Cloud API metadata url is stored without following another host", async () => {
+  let mockPort = 0;
+  const seen = [];
+  const mock = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/v27.0/okgraph1") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/rose.jpg",
+        mime_type: "image/jpeg",
+        file_size: TINY_JPEG.length,
+        id: "okgraph1"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/files/rose.jpg") {
+      assert.equal(req.headers.authorization, "Bearer unit-test-token");
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": TINY_JPEG.length });
+      res.end(TINY_JPEG);
+      return;
+    }
+    if (req.url === "/v27.0/evilgraph") {
+      const body = JSON.stringify({ url: "https://evil.example/secret.jpg", mime_type: "image/jpeg", id: "evilgraph" });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/v27.0/hugegraph") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/huge.jpg",
+        mime_type: "image/jpeg",
+        file_size: 6 * 1024 * 1024,
+        id: "hugegraph"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end("no");
+  });
+  mockPort = await listen(mock);
+  try {
+    const now = Date.parse("2026-12-16T09:00:00.000Z");
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphBaseUrl: "http://127.0.0.1:" + mockPort + "/v27.0",
+      awaitBot: true,
+      catalog: [],
+      allowCatalogNetwork: false,
+      clock: () => now,
+      whatsappRequest: () => acceptedGraph("wamid.GRAPH")
+    }, async (port) => {
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      for (const [id, imageId, caption] of [
+        ["wamid.OK", "okgraph1", "From Meta"],
+        ["wamid.EVIL", "evilgraph", "Blocked host"],
+        ["wamid.HUGE", "hugegraph", "Too big"]
+      ]) {
+        const posted = await req(port, "POST", "/webhook", imageWebhook("97455551212", id, {
+          id: imageId,
+          mime_type: "image/jpeg",
+          caption
+        }, now));
+        assert.equal(posted.status, 200);
+      }
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const messages = listed.chats[0].messages.filter((item) => item.from === "customer" && item.type === "image");
+      assert.equal(messages.length, 3);
+      const ok = messages.find((item) => item.image.caption === "From Meta");
+      assert.match(ok.image.url, /\.jpg$/);
+      assert.deepEqual((await req(port, "GET", ok.image.url, null, auth)).body, TINY_JPEG);
+      assert.equal(messages.find((item) => item.image.caption === "Blocked host").image.url, undefined);
+      assert.equal(messages.find((item) => item.image.caption === "Too big").image.url, undefined);
+      assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+      assert.equal(JSON.stringify(listed).includes("okgraph1"), false);
+      assert.equal(seen.includes("/files/huge.jpg"), false);
+      assert.equal(seen.some((url) => url.includes("evil.example")), false);
+    });
+  } finally {
+    await close(mock);
+  }
+});
+
+test("staff can send a photo, and a text reply still works", async () => {
+  const uploads = [];
+  const sent = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    whatsappRequest: (info) => {
+      sent.push(info);
+      return acceptedGraph("wamid.OUT");
+    },
+    mediaUpload: (info) => {
+      uploads.push(info);
+      return { status: 200, body: { id: "uploaded-media-" + uploads.length } };
+    }
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Do you have red roses?");
+    const auth = await session(port, "staff2", STAFF_PASSWORDS.staff2);
+    const headers = Object.assign({ "Content-Type": "application/json" }, auth);
+    const before = sent.length;
+
+    const hidden = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_JPEG, "image/jpeg", "On the way"));
+    assert.equal(hidden.status, 401);
+    assert.equal(uploads.length, 0);
+
+    const wrongType = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_PNG, "image/jpeg", "mismatch"), headers);
+    assert.equal(wrongType.status, 400);
+    assert.equal(JSON.parse(wrongType.body.toString("utf8")).error, "invalid_image");
+    const html = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", Buffer.from("<html>not</html>"), "image/png"), headers);
+    assert.equal(html.status, 400);
+    const webp = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_WEBP, "image/webp", ""), headers);
+    assert.equal(webp.status, 200);
+    const tooBig = Buffer.alloc(5 * 1024 * 1024 + 1, 0);
+    tooBig[0] = 0xff; tooBig[1] = 0xd8; tooBig[2] = 0xff;
+    const oversized = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", tooBig, "image/jpeg"), headers);
+    assert.equal(oversized.status, 400);
+    const missing = await req(port, "POST", "/api/reply-image", imageReply("wa:97455559999", TINY_JPEG, "image/jpeg", "Hi"), headers);
+    assert.equal(missing.status, 404);
+    const caption = "a".repeat(1025);
+    const longCaption = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_JPEG, "image/jpeg", caption), headers);
+    assert.equal(longCaption.status, 400);
+    assert.equal(uploads.length, 1);
+
+    const jpeg = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_JPEG, "image/jpeg", "On the way <b>"), headers);
+    assert.equal(jpeg.status, 200);
+    assert.deepEqual(JSON.parse(jpeg.body.toString("utf8")), { ok: true });
+    assert.equal(uploads.length, 2);
+    assert.equal(uploads[0].mimeType, "image/webp");
+    assert.equal(uploads[1].url, "https://graph.facebook.com/v27.0/1441636122374099/media");
+    assert.equal(uploads[1].token, "unit-test-token");
+    assert.equal(uploads[1].mimeType, "image/jpeg");
+    assert.equal(uploads[1].filename, "photo.jpg");
+    assert.deepEqual(uploads[1].bytes, TINY_JPEG);
+    const imageSend = sent.slice(before).filter((item) => item.payload && item.payload.type === "image");
+    assert.equal(imageSend.length, 2);
+    assert.equal(imageSend[0].payload.image.id, "uploaded-media-1");
+    assert.equal(imageSend[0].payload.image.caption, undefined);
+    assert.equal(imageSend[1].payload.to, "+97455551212");
+    assert.equal(imageSend[1].payload.image.id, "uploaded-media-2");
+    assert.equal(imageSend[1].payload.image.caption, "On the way <b>");
+
+    const text = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), headers);
+    assert.equal(text.status, 200);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const photos = chat.messages.filter((item) => item.type === "image");
+    assert.equal(photos.length, 2);
+    const jpegMsg = photos.find((item) => item.image && item.image.caption === "On the way <b>");
+    const webpMsg = photos.find((item) => item.image && item.image.mimeType === "image/webp");
+    assert.equal(jpegMsg.from, "agent");
+    assert.equal(jpegMsg.staffId, "staff2");
+    assert.equal(jpegMsg.staffName, "Rami");
+    assert.equal(jpegMsg.text, "Image: On the way <b>");
+    assert.match(jpegMsg.image.url, /\.jpg$/);
+    assert.deepEqual((await req(port, "GET", jpegMsg.image.url, null, auth)).body, TINY_JPEG);
+    assert.equal(webpMsg.image.caption, "");
+    assert.match(webpMsg.image.url, /\.webp$/);
+    assert.deepEqual((await req(port, "GET", webpMsg.image.url, null, auth)).body, TINY_WEBP);
+    assert.equal(chat.messages[chat.messages.length - 1].text, "The roses are ready.");
+    assert.equal(JSON.stringify(listed).includes("uploaded-media-"), false);
+    assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+    const replies = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(replies, /"staffId":"staff2"/);
+    assert.match(replies, /"staffName":"Rami"/);
+    assert.equal(replies.includes("uploaded-media-"), false);
+    assert.equal(replies.includes("unit-test-token"), false);
+    assert.equal(replies.includes(STAFF_PASSWORDS.staff2), false);
+
+    const method = await req(port, "GET", "/api/reply-image", null, auth);
+    assert.equal(method.status, 405);
+    const open = await req(port, "GET", "/api/reply-image");
+    assert.equal(open.status, 401);
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /\/api\/reply-image/);
+    assert.match(js, /Attach photo/);
+    assert.match(js, /📷 Photo/);
+    assert.match(js, /Choose a JPEG, PNG, or WebP image/);
+    assert.match(js, /That image is larger than 5 MB/);
+    assert.match(js, /The photo was not sent/);
+    assert.match(css, /\.photo-preview\[hidden\]/);
+    assert.match(css, /img\.photo/);
+  });
+});
+
+test("sending a photo is refused when WhatsApp sending is not configured", async () => {
+  let uploads = 0;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    mediaUpload: () => {
+      uploads += 1;
+      return { status: 200, body: { id: "nope" } };
+    }
+  }, async (port) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Hello");
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const sent = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_JPEG, "image/jpeg", "Hi"), Object.assign({
+      "Content-Type": "application/json"
+    }, auth));
+    assert.equal(sent.status, 503);
+    assert.equal(JSON.parse(sent.body.toString("utf8")).error, "sending_not_configured");
+    assert.equal(uploads, 0);
+    const text = await req(port, "POST", "/api/reply", JSON.stringify({ id: "wa:97455551212", text: "Still text" }), auth);
+    assert.equal(text.status, 503);
+  });
+});
+
+test("the media upload posts multipart bytes and then sends the image id", async () => {
+  const calls = [];
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      calls.push({
+        url: req.url,
+        type: String(req.headers["content-type"] || ""),
+        authorization: req.headers.authorization || "",
+        body
+      });
+      if (String(req.headers["content-type"] || "").startsWith("multipart/form-data")) {
+        const json = Buffer.from(JSON.stringify({ id: "local-media-9" }));
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": json.length });
+        res.end(json);
+        return;
+      }
+      const json = Buffer.from(JSON.stringify({ messaging_product: "whatsapp", messages: [{ id: "wamid.LOCAL" }] }));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": json.length });
+      res.end(json);
+    });
+  });
+  const mockPort = await listen(mock);
+  try {
+    const mediaUrl = "http://127.0.0.1:" + mockPort + "/v27.0/1441636122374099/media";
+    const messagesUrl = "http://127.0.0.1:" + mockPort + "/v27.0/1441636122374099/messages";
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphMediaUrl: mediaUrl,
+      graphMessagesUrl: messagesUrl,
+      awaitBot: true,
+      catalog: [],
+      allowCatalogNetwork: false
+    }, async (port) => {
+      await seedInbound(port, "97455551212", "wamid.IN", "Need a bouquet");
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      const sent = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_PNG, "image/png", "Pink roses"), Object.assign({
+        "Content-Type": "application/json"
+      }, auth));
+      assert.equal(sent.status, 200, sent.body.toString("utf8"));
+      const upload = calls.find((item) => item.url.endsWith("/media"));
+      assert.ok(upload);
+      assert.equal(upload.authorization, "Bearer unit-test-token");
+      assert.match(upload.type, /multipart\/form-data/);
+      assert.equal(upload.body.includes(TINY_PNG), true);
+      assert.match(upload.body.toString("latin1"), /name="messaging_product"\r\n\r\nwhatsapp/);
+      assert.match(upload.body.toString("latin1"), /name="type"\r\n\r\nimage\/png/);
+      assert.match(upload.body.toString("latin1"), /filename="photo\.png"/);
+      assert.equal(upload.body.includes("unit-test-token"), false);
+      const message = calls.filter((item) => item.url.endsWith("/messages")).map((item) => JSON.parse(item.body.toString("utf8"))).find((item) => item.type === "image");
+      assert.ok(message);
+      assert.equal(message.to, "+97455551212");
+      assert.deepEqual(message.image, { id: "local-media-9", caption: "Pink roses" });
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const photo = listed.chats[0].messages.find((item) => item.type === "image");
+      assert.equal(photo.staffName, "Owner");
+      assert.equal(photo.image.caption, "Pink roses");
+      assert.deepEqual((await req(port, "GET", photo.image.url, null, auth)).body, TINY_PNG);
+      assert.equal(JSON.stringify(listed).includes("local-media-9"), false);
+    });
+  } finally {
+    await close(mock);
+  }
+});
+
+test("photos stay in the chat for shadow mode and bot mode and still mark the chat unread", async () => {
+  const seen = [];
+  const asked = [];
+  let now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    typingIndicator: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.MODE");
+    },
+    mediaRequest: () => ({ mimeType: "image/jpeg", bytes: TINY_JPEG }),
+    openaiRequest: (info) => {
+      const raw = JSON.stringify(info.payload);
+      asked.push(raw);
+      if (raw.includes("Required meaning")) {
+        return modelBody(JSON.stringify({
+          messages: ["Unfortunately this arrangement is unavailable at the moment.", "Pearl is available (QAR 550)."]
+        }));
+      }
+      return modelBody(JSON.stringify({ action: "reply", available: false, suggestions: ["Pearl"] }));
+    }
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const day = await req(port, "POST", "/webhook", imageWebhook("97455551212", "shadow-photo", {
+      id: "shadow-photo",
+      mime_type: "image/jpeg",
+      caption: "Do you have this one?"
+    }, now));
+    assert.equal(day.status, 200);
+    assert.equal(seen.some((item) => item && (item.type === "image" || item.type === "text" || item.typing_indicator)), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    assert.equal(disk.chats["97455551212"].suggestions[0].customerText, "Image: Do you have this one?");
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(shadowChat.suggestions, undefined);
+    assert.equal(shadowChat.mode, "human");
+    assert.equal(shadowChat.unread, 1);
+    const shadowPhoto = shadowChat.messages.find((item) => item.type === "image");
+    assert.equal(shadowPhoto.text, "Image: Do you have this one?");
+    assert.match(shadowPhoto.image.url, /\.jpg$/);
+    assert.deepEqual((await req(port, "GET", shadowPhoto.image.url, null, staff)).body, TINY_JPEG);
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    assert.equal(ownerView.chats[0].suggestions[0].customerText, "Image: Do you have this one?");
+
+    const off = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: false }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(off.status, 200);
+    const botPhoto = await req(port, "POST", "/webhook", imageWebhook("97455551313", "bot-photo", {
+      id: "bot-photo",
+      mime_type: "image/jpeg",
+      caption: "Do you have this one?"
+    }, now));
+    assert.equal(botPhoto.status, 200);
+    const botView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const live = botView.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(live.mode, "bot");
+    assert.equal(live.unread, 1);
+    const customer = live.messages.find((item) => item.from === "customer" && item.type === "image");
+    assert.ok(customer);
+    assert.equal(customer.image.caption, "Do you have this one?");
+    assert.match(customer.image.url, /\.jpg$/);
+    assert.ok(live.messages.some((item) => item.from === "agent"));
+    assert.ok(asked.some((raw) => raw.includes(TINY_JPEG.toString("base64"))));
+    assert.equal(seen.some((item) => item && item.type === "text"), true);
+
+    const read = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551313", read: true }), staff);
+    assert.equal(read.status, 200);
+    assert.equal(JSON.parse(read.body.toString("utf8")).unread, 0);
+    const follow = await req(port, "POST", "/webhook", imageWebhook("97455551313", "bot-photo-2", {
+      id: "bot-photo-2",
+      mime_type: "image/jpeg"
+    }, now + 60000));
+    assert.equal(follow.status, 200);
+    const after = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    assert.equal(after.chats.find((item) => item.id === "wa:97455551313").unread, 1);
+    assert.equal(after.chats.find((item) => item.id === "wa:97455551313").messages.filter((item) => item.type === "image" && item.from === "customer").length, 2);
+
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551313", mode: "human" }), staff);
+    assert.equal(human.status, 200);
+    const before = seen.length;
+    const quiet = await req(port, "POST", "/webhook", imageWebhook("97455551313", "human-photo", {
+      id: "human-photo",
+      mime_type: "image/jpeg",
+      caption: "Another bouquet"
+    }, now + 120000));
+    assert.equal(quiet.status, 200);
+    assert.equal(seen.length, before);
+    const paused = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const pausedChat = paused.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(pausedChat.mode, "human");
+    assert.ok(pausedChat.messages.some((item) => item.image && item.image.caption === "Another bouquet"));
+    const page = (await req(port, "GET", "/", null, staff)).body.toString("utf8");
+    assert.match(page, /Sample chats are placeholders/);
+  });
+});

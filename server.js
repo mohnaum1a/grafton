@@ -9,15 +9,20 @@
 // sign in on the same computer. If no owner password and no staff password is
 // set, the inbox stays closed and stored messages are not returned.
 // POST /api/reply sends a text reply through the WhatsApp Cloud API from phone
-// number id 1441636122374099 (+974 3348 9933). The access token is
-// WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the inbox
-// says sending is not configured. Replies are stored separately from webhook
-// events and record which signed-in person sent them.
-// Chats, replies, assignments, labels, bot/human mode, unread state, and that
-// staff attribution are written under DATA_DIR (default: webhook-data next to
-// this file). Mount a persistent disk at that path on Render or the files are
-// lost on deploy. POST /api/chat updates assignment, labels, mode, and read
-// state. A new customer message marks that chat unread for the whole team.
+// number id 1441636122374099 (+974 3348 9933). POST /api/reply-image sends a
+// JPEG, PNG, or WebP photo up to 5 MB, with an optional caption. The access
+// token is WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails
+// and the inbox says sending is not configured. Replies are stored separately
+// from webhook events and record which signed-in person sent them.
+// Incoming image messages are downloaded with that token and stored under
+// DATA_DIR/media. GET /api/media/<file> serves a stored photo only to a
+// signed-in inbox session.
+// Chats, replies, photos, assignments, labels, bot/human mode, unread state,
+// and that staff attribution are written under DATA_DIR (default: webhook-data
+// next to this file). Mount a persistent disk at that path on Render or the
+// files are lost on deploy. POST /api/chat updates assignment, labels, mode,
+// and read state. A new customer message, including a photo, marks that chat
+// unread for the whole team.
 // POST /api/chat with { read: true } marks it read. GET /api/messages does not.
 // Changing mode or read state does not send a WhatsApp message.
 // A new WhatsApp chat starts in Bot mode and can get an automatic reply. Human
@@ -49,6 +54,9 @@ const MAX_READ = 2 * 1024 * 1024;
 const MAX_MESSAGES = 300;
 const MAX_REPLY_BODY = 64 * 1024;
 const MAX_OUTBOUND = 4096;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_JSON = 8 * 1024 * 1024;
+const MAX_CAPTION = 1024;
 const WHATSAPP_PHONE_NUMBER_ID = "1441636122374099";
 const WHATSAPP_GRAPH_VERSION = "v27.0";
 const STARTER_LABELS = ["Product question", "Order help", "Payment", "Complaint"];
@@ -83,7 +91,9 @@ function createServer(options = {}) {
   const stateFile = path.join(dataDir, "inbox-state.json");
   const shadowFile = path.join(dataDir, "shadow-mode.json");
   const sessionsFile = path.join(dataDir, "sessions.json");
+  const mediaDir = path.join(dataDir, "media");
   fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(mediaDir, { recursive: true });
   let stateQueue = Promise.resolve();
   let sessionQueue = Promise.resolve();
   let catalogCache = null;
@@ -249,7 +259,7 @@ function createServer(options = {}) {
       handleLogout(req, res);
       return;
     }
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export") {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || isMediaApiPath(page)) {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
@@ -269,6 +279,14 @@ function createServer(options = {}) {
     }
     if (page === "/api/reply") {
       handleReply(req, res);
+      return;
+    }
+    if (page === "/api/reply-image") {
+      handleImageReply(req, res);
+      return;
+    }
+    if (isMediaApiPath(page)) {
+      sendStoredMedia(req, res, page);
       return;
     }
     if (page === "/api/shadow") {
@@ -419,6 +437,66 @@ function createServer(options = {}) {
     });
   }
 
+  function handleImageReply(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const actor = currentActor(req);
+    readLimitedBody(req, res, MAX_IMAGE_JSON, (raw) => {
+      Promise.resolve()
+        .then(() => processImageReply(raw, actor))
+        .then((result) => {
+          if (!res.headersSent) writeJson(res, result.status, result.body);
+        })
+        .catch(() => {
+          if (!res.headersSent) writeJson(res, 502, { error: "send_failed" });
+        });
+    });
+  }
+
+  function sendStoredMedia(req, res, page) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const name = mediaFileName(page);
+    const file = name ? resolveMediaPath(mediaDir, name) : "";
+    let data = null;
+    if (file) {
+      try {
+        const stat = fs.statSync(file);
+        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_IMAGE_BYTES) data = fs.readFileSync(file);
+      } catch (err) {
+        data = null;
+      }
+    }
+    const mime = data ? sniffImage(data) : "";
+    const ext = name ? name.slice(name.lastIndexOf(".") + 1) : "";
+    if (!data || !mime || mime !== mimeForExt(ext)) {
+      const missing = "Not found";
+      res.writeHead(404, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Length": Buffer.byteLength(missing)
+      });
+      if (req.method === "HEAD") res.end();
+      else res.end(missing);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Length": data.length,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": "inline; filename=\"photo." + ext + "\""
+    });
+    if (req.method === "HEAD") res.end();
+    else res.end(data);
+  }
+
   function handleChatUpdate(req, res) {
     if (req.method !== "POST") {
       res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
@@ -494,6 +572,78 @@ function createServer(options = {}) {
     return { status: 200, body: { ok: true } };
   }
 
+  async function processImageReply(raw, actor) {
+    if (!actor) return { status: 401, body: { error: "unauthorized" } };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { status: 400, body: { error: "invalid_image" } };
+    }
+    const obj = asObject(parsed);
+    if (!obj) return { status: 400, body: { error: "invalid_image" } };
+    const phone = phoneFromChatId(obj.id);
+    const caption = cleanOutbound(typeof obj.caption === "string" ? obj.caption : "");
+    if (!phone || caption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+    const bytes = decodeImageBase64(obj.data);
+    const mimeType = bytes ? sniffImage(bytes) : "";
+    const claimed = normalizeImageMime(obj.mimeType);
+    if (!bytes || !mimeType || (claimed && claimed !== mimeType)) {
+      return { status: 400, body: { error: "invalid_image" } };
+    }
+    const token = configuredAccessToken();
+    if (!token) return { status: 503, body: { error: "sending_not_configured" } };
+    if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
+
+    let uploadedId = "";
+    try {
+      const uploaded = await deliverMediaUpload(token, {
+        bytes,
+        mimeType,
+        filename: "photo." + extForMime(mimeType)
+      });
+      uploadedId = acceptedMediaId(uploaded);
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
+
+    const image = { id: uploadedId };
+    if (caption) image.caption = caption;
+    let delivered;
+    try {
+      delivered = await deliverWhatsApp(token, {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: "+" + phone,
+        type: "image",
+        image
+      });
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!acceptedWhatsApp(delivered)) return { status: 502, body: { error: "send_failed" } };
+
+    try {
+      const stored = writeMediaFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
+      if (!stored) return { status: 500, body: { error: "store_failed" } };
+      fs.appendFileSync(repliesFile, JSON.stringify({
+        sentAt: new Date().toISOString(),
+        phone,
+        text: caption ? "Image: " + caption : "Image",
+        link: false,
+        type: "image",
+        mediaKey: stored.key,
+        mimeType,
+        staffId: actor.id,
+        staffName: actor.name
+      }) + "\n");
+    } catch (err) {
+      return { status: 500, body: { error: "store_failed" } };
+    }
+    return { status: 200, body: { ok: true } };
+  }
+
   function knownInboundPhone(phone) {
     try {
       for (const line of loadTailLines(eventsFile)) {
@@ -521,6 +671,27 @@ function createServer(options = {}) {
     return postWhatsApp(url, token, payload, options.allowGraphNetwork !== false);
   }
 
+  function mediaUploadUrl() {
+    if (typeof options.graphMediaUrl === "string" && options.graphMediaUrl.trim()) {
+      return options.graphMediaUrl.trim();
+    }
+    return "https://graph.facebook.com/" + WHATSAPP_GRAPH_VERSION + "/" + WHATSAPP_PHONE_NUMBER_ID + "/media";
+  }
+
+  function deliverMediaUpload(token, file) {
+    const url = mediaUploadUrl();
+    if (typeof options.mediaUpload === "function") {
+      return Promise.resolve().then(() => options.mediaUpload({
+        url,
+        token,
+        mimeType: file.mimeType,
+        filename: file.filename,
+        bytes: file.bytes
+      }));
+    }
+    return postWhatsAppMedia(url, token, file, options.allowGraphNetwork !== false);
+  }
+
   function inboxAuthorized(req) {
     return Boolean(currentActor(req));
   }
@@ -533,7 +704,7 @@ function createServer(options = {}) {
     try {
       sendingConfigured = Boolean(configuredAccessToken());
       state = loadState();
-      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
+      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
     } catch (err) {
       writeJson(res, 500, {
         chats: [],
@@ -713,7 +884,7 @@ function createServer(options = {}) {
 
   function shadowRows(sinceMs) {
     const state = loadState();
-    const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
+    const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
     const rows = [];
     for (const chat of chats) {
       const phone = phoneFromChatId(chat.id);
@@ -984,6 +1155,11 @@ function createServer(options = {}) {
       });
     } catch (err) {
       console.error("unread update failed");
+    }
+    try {
+      await persistInboundImages(items);
+    } catch (err) {
+      console.error("image save failed");
     }
     const groups = new Map();
     for (const item of items) {
@@ -1337,7 +1513,7 @@ function createServer(options = {}) {
 
   function transcriptFor(phone, state) {
     try {
-      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff());
+      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
       const chat = chats.find((item) => item.id === "wa:" + phone);
       if (!chat) return [];
       return chat.messages.slice(-12).map((item) => ({ from: item.from, text: item.text }));
@@ -1362,27 +1538,61 @@ function createServer(options = {}) {
     return products;
   }
 
+  async function persistInboundImages(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || item.type !== "image" || !item.imageId) continue;
+      try {
+        await ensureInboundImage(item);
+      } catch (err) {
+        console.error("image save failed");
+      }
+    }
+  }
+
+  async function ensureInboundImage(item) {
+    if (!item || !safeMediaId(item.imageId)) return null;
+    const key = mediaKeyFor(item.imageId);
+    const existing = findStoredFile(mediaDir, key);
+    if (existing) return existing;
+    const token = configuredAccessToken();
+    if (!token) return null;
+    const fetched = await fetchWhatsAppMedia(item.imageId, token, item.mimeType);
+    if (!fetched) return null;
+    return writeMediaFile(mediaDir, key, fetched.bytes, fetched.mimeType);
+  }
+
+  async function fetchWhatsAppMedia(mediaId, token, mimeHint) {
+    if (!safeMediaId(mediaId) || !token) return null;
+    if (typeof options.mediaRequest === "function") {
+      const media = await options.mediaRequest({ mediaId, token });
+      return normalizeFetchedMedia(media, mimeHint);
+    }
+    if (options.allowGraphNetwork === false) return null;
+    const localGraph = loopbackBase(options.graphBaseUrl);
+    const metaUrl = (localGraph || ("https://graph.facebook.com/" + WHATSAPP_GRAPH_VERSION)) + "/" + encodeURIComponent(mediaId);
+    const meta = await getJson(metaUrl, token);
+    const remote = meta && meta.body && typeof meta.body.url === "string" ? meta.body.url : "";
+    if (!remote || !downloadableMediaUrl(remote, Boolean(localGraph))) return null;
+    const declared = Number(meta.body && meta.body.file_size);
+    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) return null;
+    const file = await getBytes(remote, token, MAX_IMAGE_BYTES, Boolean(localGraph));
+    if (!file || !file.length || file.length > MAX_IMAGE_BYTES) return null;
+    const mimeType = sniffImage(file);
+    const claimed = normalizeImageMime(mimeHint || (meta.body && meta.body.mime_type));
+    if (!mimeType || (claimed && claimed !== mimeType)) return null;
+    return { bytes: file, mimeType };
+  }
+
   async function customerImage(batch) {
     const item = batch.find((entry) => entry.type === "image" && entry.imageId);
     if (!item) return null;
-    const token = configuredAccessToken();
-    if (!token) return null;
     try {
-      if (typeof options.mediaRequest === "function") {
-        const media = await options.mediaRequest({ mediaId: item.imageId, token });
-        if (!media || typeof media.base64 !== "string" || !media.base64) return null;
-        return {
-          mimeType: clip(media.mimeType || item.mimeType, 80) || "image/jpeg",
-          base64: media.base64.slice(0, 1800000)
-        };
-      }
-      if (options.allowGraphNetwork === false) return null;
-      const meta = await getJson("https://graph.facebook.com/" + WHATSAPP_GRAPH_VERSION + "/" + encodeURIComponent(item.imageId), token);
-      const remote = meta && meta.body && typeof meta.body.url === "string" ? meta.body.url : "";
-      if (!remote || !allowedMediaUrl(remote)) return null;
-      const file = await getBytes(remote, token, 1200000);
-      if (!file || !file.length) return null;
-      return { mimeType: clip(item.mimeType || (meta.body && meta.body.mime_type), 80) || "image/jpeg", base64: file.toString("base64") };
+      const stored = await ensureInboundImage(item);
+      if (!stored) return null;
+      const bytes = fs.readFileSync(stored.file);
+      if (!bytes.length) return null;
+      return { mimeType: stored.mimeType, base64: bytes.toString("base64").slice(0, 1800000) };
     } catch (err) {
       return null;
     }
@@ -1790,7 +2000,7 @@ function tokenMatches(provided, expected) {
   return crypto.timingSafeEqual(left, right);
 }
 
-function buildChats(lines, replyLines, state, staff) {
+function buildChats(lines, replyLines, state, staff, mediaDir) {
   const names = new Map();
   const messages = [];
   const seen = new Set();
@@ -1827,18 +2037,7 @@ function buildChats(lines, replyLines, state, staff) {
   }
   const chats = [];
   for (const [phone, msgs] of groups) {
-    const visible = msgs.map((item) => {
-      const out = {
-        from: item.from || "customer",
-        text: item.text,
-        type: item.type,
-        t: item.t
-      };
-      if (item.link) out.link = true;
-      if (item.staffId) out.staffId = item.staffId;
-      if (item.staffName) out.staffName = item.staffName;
-      return out;
-    });
+    const visible = msgs.map((item) => publicMessage(item, mediaDir));
     visible.sort((a, b) => a.t - b.t);
     const chat = {
       id: "wa:" + phone,
@@ -1862,11 +2061,13 @@ function replyItems(lines, inboundByPhone) {
     const item = {
       phone: reply.phone,
       text: reply.text,
-      type: "text",
+      type: reply.type === "image" ? "image" : "text",
       t: reply.t,
       link: reply.link,
       from: "agent"
     };
+    if (reply.mediaKey) item.mediaKey = reply.mediaKey;
+    if (typeof reply.caption === "string") item.caption = reply.caption;
     if (reply.staffId) item.staffId = reply.staffId;
     if (reply.staffName) item.staffName = reply.staffName;
     items.push(item);
@@ -1897,6 +2098,14 @@ function parseReplyLine(line) {
   const staffName = clip(obj.staffName, 40);
   if (/^(owner|staff[1-4]|bot)$/.test(staffId)) result.staffId = staffId;
   if (staffName) result.staffName = staffName;
+  if (obj.type === "image") {
+    const key = typeof obj.mediaKey === "string" ? obj.mediaKey : "";
+    if (/^[a-f0-9]{32}$/.test(key)) {
+      result.type = "image";
+      result.mediaKey = key;
+      result.caption = captionFromImageText(text);
+    }
+  }
   return result;
 }
 
@@ -1993,8 +2202,16 @@ function messageItem(msg, receivedAt, seen) {
     if (seen.has(key)) return null;
     seen.add(key);
   }
+  const type = safeType(obj.type);
   const text = clip(messageText(obj), 2000) || "Message";
-  return { phone, text, type: safeType(obj.type), t: messageTime(obj, receivedAt) };
+  const item = { phone, text, type, t: messageTime(obj, receivedAt) };
+  if (type === "image") {
+    const image = asObject(obj.image);
+    const mediaId = clip(image && image.id, 200);
+    item.caption = clip(image && image.caption, 2000);
+    if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
+  }
+  return item;
 }
 
 function messageText(msg) {
@@ -2138,12 +2355,40 @@ function fetchShopHtml() {
   });
 }
 
+function loopbackBase(value) {
+  if (typeof value !== "string" || !value.trim()) return "";
+  let target;
+  try {
+    target = new URL(value.trim());
+  } catch (err) {
+    return "";
+  }
+  const host = target.hostname.toLowerCase();
+  if (target.username || target.password) return "";
+  if (target.protocol !== "http:" && target.protocol !== "https:") return "";
+  if (host !== "127.0.0.1" && host !== "localhost") return "";
+  return target.origin + target.pathname.replace(/\/$/, "");
+}
+
+function downloadableMediaUrl(urlString, allowLoopback) {
+  if (allowedMediaUrl(urlString)) return true;
+  if (!allowLoopback) return false;
+  return Boolean(loopbackBase(urlString));
+}
+
 function getJson(urlString, token) {
+  let host = "";
+  try {
+    host = new URL(urlString).hostname.toLowerCase();
+  } catch (err) {
+    return Promise.resolve(null);
+  }
+  if (host !== "graph.facebook.com" && host !== "127.0.0.1" && host !== "localhost") return Promise.resolve(null);
   return requestBuffer("GET", urlString, {
     headers: { Authorization: "Bearer " + token },
     timeout: 10000,
     maxBytes: MAX_BODY,
-    allowHosts: ["graph.facebook.com"]
+    allowHosts: [host]
   }).then((result) => {
     if (!result || result.status < 200 || result.status >= 300) return null;
     try {
@@ -2154,8 +2399,8 @@ function getJson(urlString, token) {
   });
 }
 
-function getBytes(urlString, token, maxBytes) {
-  if (!allowedMediaUrl(urlString)) return Promise.resolve(null);
+function getBytes(urlString, token, maxBytes, allowLoopback) {
+  if (!downloadableMediaUrl(urlString, allowLoopback === true)) return Promise.resolve(null);
   let host = "";
   try {
     host = new URL(urlString).hostname.toLowerCase();
@@ -2262,6 +2507,202 @@ function requestBuffer(method, urlString, settings) {
   });
 }
 
+function publicMessage(item, mediaDir) {
+  const out = {
+    from: item.from || "customer",
+    text: item.text,
+    type: item.type,
+    t: item.t
+  };
+  if (item.link) out.link = true;
+  if (item.staffId) out.staffId = item.staffId;
+  if (item.staffName) out.staffName = item.staffName;
+  if (item.type === "image") {
+    const caption = typeof item.caption === "string" ? item.caption : captionFromImageText(item.text);
+    const image = { caption };
+    const stored = mediaDir && item.mediaKey ? findStoredFile(mediaDir, item.mediaKey) : null;
+    if (stored) {
+      image.url = "/api/media/" + stored.name;
+      image.mimeType = stored.mimeType;
+    }
+    out.image = image;
+  }
+  return out;
+}
+
+function captionFromImageText(text) {
+  const value = typeof text === "string" ? text : "";
+  if (value === "Image") return "";
+  if (value.startsWith("Image: ")) return value.slice(7);
+  return "";
+}
+
+function isMediaApiPath(page) {
+  return page === "/api/media" || (typeof page === "string" && page.startsWith("/api/media/"));
+}
+
+function mediaFileName(page) {
+  const match = /^\/api\/media\/([a-f0-9]{32}\.(?:jpg|png|webp))$/.exec(page || "");
+  return match ? match[1] : "";
+}
+
+function mediaKeyFor(mediaId) {
+  return crypto.createHash("sha256").update(String(mediaId)).digest("hex").slice(0, 32);
+}
+
+function safeMediaId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(id);
+}
+
+function normalizeImageMime(value) {
+  const mime = typeof value === "string" ? value.toLowerCase().split(";")[0].trim() : "";
+  if (mime === "image/jpg" || mime === "image/jpeg" || mime === "image/pjpeg") return "image/jpeg";
+  if (mime === "image/png") return "image/png";
+  if (mime === "image/webp") return "image/webp";
+  return "";
+}
+
+function extForMime(mime) {
+  if (mime === "image/jpeg") return "jpg";
+  if (mime === "image/png") return "png";
+  if (mime === "image/webp") return "webp";
+  return "";
+}
+
+function mimeForExt(ext) {
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "png") return "image/png";
+  if (ext === "webp") return "image/webp";
+  return "";
+}
+
+function sniffImage(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return "";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) return "image/png";
+  if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  return "";
+}
+
+function decodeImageBase64(value) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/\s/g, "");
+  if (!clean || clean.length > MAX_IMAGE_JSON || clean.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const bytes = Buffer.from(clean, "base64");
+  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES || !sniffImage(bytes)) return null;
+  return bytes;
+}
+
+function normalizeFetchedMedia(media, mimeHint) {
+  if (!media || typeof media !== "object") return null;
+  let bytes = null;
+  if (Buffer.isBuffer(media.bytes)) bytes = media.bytes;
+  else if (typeof media.base64 === "string" && media.base64) bytes = decodeImageBase64(media.base64);
+  if (!bytes) return null;
+  const mimeType = sniffImage(bytes);
+  const claimed = normalizeImageMime(media.mimeType || mimeHint);
+  if (!mimeType || (claimed && claimed !== mimeType)) return null;
+  return { bytes, mimeType };
+}
+
+function resolveMediaPath(mediaDir, name) {
+  if (typeof name !== "string" || !/^[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(name)) return "";
+  const root = path.resolve(mediaDir);
+  const file = path.resolve(root, name);
+  const rel = path.relative(root, file);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return "";
+  return file;
+}
+
+function findStoredFile(mediaDir, key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  for (const ext of ["jpg", "png", "webp"]) {
+    const name = key + "." + ext;
+    const file = resolveMediaPath(mediaDir, name);
+    if (!file) continue;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size < 12 || stat.size > MAX_IMAGE_BYTES) continue;
+      const sample = Buffer.alloc(12);
+      const fd = fs.openSync(file, "r");
+      try {
+        fs.readSync(fd, sample, 0, 12, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const mimeType = mimeForExt(ext);
+      if (sniffImage(sample) !== mimeType) continue;
+      return { key, name, file, mimeType, size: stat.size };
+    } catch (err) {
+      // Try the next extension. A missing file is not an error for the inbox.
+    }
+  }
+  return null;
+}
+
+function writeMediaFile(mediaDir, key, bytes, mimeType) {
+  const ext = extForMime(mimeType);
+  if (!ext || typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_IMAGE_BYTES) return null;
+  if (sniffImage(bytes) !== mimeType) return null;
+  const existing = findStoredFile(mediaDir, key);
+  if (existing && existing.mimeType === mimeType) return existing;
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const name = key + "." + ext;
+  const file = resolveMediaPath(mediaDir, name);
+  if (!file) return null;
+  const tmp = path.join(path.resolve(mediaDir), "." + key + "-" + crypto.randomBytes(4).toString("hex") + ".tmp");
+  const rel = path.relative(path.resolve(mediaDir), tmp);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  try {
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, file);
+    for (const other of ["jpg", "png", "webp"]) {
+      if (other === ext) continue;
+      const stale = resolveMediaPath(mediaDir, key + "." + other);
+      if (!stale) continue;
+      try { fs.unlinkSync(stale); } catch (ignore) {}
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (ignore) {}
+    return null;
+  }
+  return { key, name, file, mimeType, size: bytes.length };
+}
+
+function acceptedMediaId(result) {
+  if (!result || typeof result.status !== "number") return "";
+  if (result.status < 200 || result.status >= 300) return "";
+  const body = asObject(result.body);
+  const id = body && typeof body.id === "string" ? body.id.trim() : "";
+  return safeMediaId(id) ? id : "";
+}
+
+function encodeMultipart(fields, file) {
+  const boundary = "grafton" + crypto.randomBytes(16).toString("hex");
+  const chunks = [];
+  for (const [name, value] of fields) {
+    chunks.push(Buffer.from(
+      "--" + boundary + "\r\n" +
+      "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" +
+      value + "\r\n"
+    ));
+  }
+  const filename = String(file.filename || "photo.jpg").replace(/[^A-Za-z0-9._-]/g, "");
+  chunks.push(Buffer.from(
+    "--" + boundary + "\r\n" +
+    "Content-Disposition: form-data; name=\"file\"; filename=\"" + (filename || "photo.jpg") + "\"\r\n" +
+    "Content-Type: " + file.mimeType + "\r\n\r\n"
+  ));
+  chunks.push(file.bytes);
+  chunks.push(Buffer.from("\r\n--" + boundary + "--\r\n"));
+  return { boundary, body: Buffer.concat(chunks) };
+}
+
 function postWhatsApp(urlString, token, payload, allowNetwork) {
   if (allowNetwork === false) return Promise.reject(new Error("graph network disabled"));
   return new Promise((resolve, reject) => {
@@ -2317,6 +2758,35 @@ function postWhatsApp(urlString, token, payload, allowNetwork) {
     req.on("error", reject);
     req.write(body);
     req.end();
+  });
+}
+
+function postWhatsAppMedia(urlString, token, file, allowNetwork) {
+  if (allowNetwork === false) return Promise.reject(new Error("graph network disabled"));
+  if (!file || !Buffer.isBuffer(file.bytes) || !normalizeImageMime(file.mimeType)) {
+    return Promise.reject(new Error("invalid image"));
+  }
+  const encoded = encodeMultipart([
+    ["messaging_product", "whatsapp"],
+    ["type", file.mimeType]
+  ], file);
+  return requestBuffer("POST", urlString, {
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "multipart/form-data; boundary=" + encoded.boundary
+    },
+    body: encoded.body,
+    timeout: 20000,
+    maxBytes: MAX_BODY
+  }).then((result) => {
+    if (!result) return { status: 0, body: null };
+    let parsed = null;
+    try {
+      parsed = JSON.parse(result.body.toString("utf8"));
+    } catch (err) {
+      parsed = null;
+    }
+    return { status: result.status, body: parsed };
   });
 }
 
