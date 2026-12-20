@@ -3622,3 +3622,956 @@ test("voice notes stay in the chat for shadow mode and bot mode and still mark t
     assert.deepEqual((await req(port, "GET", keptPhoto.image.url, null, staff)).body, TINY_JPEG);
   });
 });
+
+const TINY_PDF = Buffer.from("%PDF-1.1\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+
+function documentWebhook(phone, id, document, atMs) {
+  return recentPayload(phone, id, { type: "document", document }, atMs);
+}
+
+function documentReply(id, bytes, mimeType, filename, caption) {
+  const body = { id, mimeType, filename, data: bytes.toString("base64") };
+  if (caption != null) body.caption = caption;
+  return JSON.stringify(body);
+}
+
+test("incoming WhatsApp PDFs are stored, shown, and served only to a signed-in session", async () => {
+  const fetched = [];
+  const now = Date.parse("2026-12-20T09:28:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.BOT"),
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      if (mediaId === "bad-pdf") return { mimeType: "application/pdf", bytes: Buffer.from("not a pdf file") };
+      if (mediaId === "boom-pdf") throw new Error("meta down");
+      if (mediaId === "word-doc") return { mimeType: "application/msword", bytes: Buffer.from("PK word") };
+      return { mimeType: "application/pdf", bytes: TINY_PDF };
+    }
+  }, async (port, dir) => {
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const hidden = await req(port, "POST", "/webhook", documentWebhook("97455551212", "wamid.PDF", {
+      id: "MEDIA_ID_PDF",
+      mime_type: "application/pdf",
+      filename: "invoice<script>.pdf",
+      caption: "Please check <b>this</b>"
+    }, now));
+    assert.equal(hidden.status, 200);
+    assert.equal(hidden.body.toString("utf8"), "EVENT_RECEIVED");
+
+    const closed = await req(port, "GET", "/api/messages");
+    assert.equal(closed.status, 401);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(chat.unread, 1);
+    const pdf = chat.messages.find((item) => item.type === "document");
+    assert.equal(pdf.from, "customer");
+    assert.equal(pdf.text, "Please check <b>this</b>");
+    assert.equal(pdf.document.filename, "invoice_script_.pdf");
+    assert.equal(pdf.document.caption, "Please check <b>this</b>");
+    assert.match(pdf.document.url, /^\/api\/media\/[a-f0-9]{32}\.pdf$/);
+    assert.equal(pdf.document.mimeType, "application/pdf");
+    const raw = JSON.stringify(listed);
+    assert.equal(raw.includes("MEDIA_ID_PDF"), false);
+    assert.equal(raw.includes("unit-test-token"), false);
+    assert.equal(raw.includes("wamid."), false);
+
+    const fileUrl = pdf.document.url;
+    const denied = await req(port, "GET", fileUrl);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.body.includes(TINY_PDF), false);
+    const headDenied = await req(port, "HEAD", fileUrl);
+    assert.equal(headDenied.status, 401);
+    const served = await req(port, "GET", fileUrl, null, auth);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers["content-type"], "application/pdf");
+    assert.equal(served.headers["x-content-type-options"], "nosniff");
+    assert.match(served.headers["cache-control"], /private/);
+    assert.match(served.headers["content-disposition"], /filename="invoice_script_\.pdf"/);
+    assert.deepEqual(served.body, TINY_PDF);
+    const downloaded = await req(port, "GET", fileUrl + "?download=1", null, auth);
+    assert.equal(downloaded.status, 200);
+    assert.match(downloaded.headers["content-disposition"], /^attachment;/);
+    assert.match(downloaded.headers["content-disposition"], /filename="invoice_script_\.pdf"/);
+    assert.deepEqual(downloaded.body, TINY_PDF);
+
+    const again = await req(port, "POST", "/webhook", documentWebhook("97455551212", "wamid.PDF", {
+      id: "MEDIA_ID_PDF",
+      mime_type: "application/pdf",
+      filename: "invoice<script>.pdf",
+      caption: "Please check <b>this</b>"
+    }, now));
+    assert.equal(again.status, 200);
+    assert.equal(fetched.filter((item) => item.mediaId === "MEDIA_ID_PDF").length, 1);
+    assert.equal(fetched.every((item) => item.token === "unit-test-token" && item.kind === "document"), true);
+
+    await req(port, "POST", "/webhook", documentWebhook("97455551212", "wamid.NAMED", {
+      id: "named-pdf",
+      filename: "order-form.pdf"
+    }, now + 1000));
+    const more = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const named = more.chats[0].messages.find((item) => item.document && item.document.filename === "order-form.pdf");
+    assert.equal(named.text, "Document: order-form.pdf");
+    assert.match(named.document.url, /\.pdf$/);
+    assert.deepEqual((await req(port, "GET", named.document.url, null, auth)).body, TINY_PDF);
+    assert.equal(more.chats[0].unread, 2);
+
+    const opened = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, auth));
+    assert.equal(opened.status, 200);
+    assert.equal(JSON.parse(opened.body.toString("utf8")).unread, 0);
+
+    const outside = path.join(dir, "outside.pdf");
+    await req(port, "POST", "/webhook", documentWebhook("97455551313", "wamid.TRAVERSAL", {
+      id: "../outside",
+      mime_type: "application/pdf",
+      filename: "../../outside.pdf"
+    }, now));
+    await req(port, "POST", "/webhook", documentWebhook("97455551313", "wamid.BAD", {
+      id: "bad-pdf",
+      mime_type: "application/pdf",
+      filename: "broken.pdf",
+      caption: "still here"
+    }, now));
+    await req(port, "POST", "/webhook", documentWebhook("97455551414", "wamid.BOOM", {
+      id: "boom-pdf",
+      mime_type: "application/pdf",
+      filename: "missing.pdf"
+    }, now));
+    await req(port, "POST", "/webhook", documentWebhook("97455551515", "wamid.WORD", {
+      id: "word-doc",
+      mime_type: "application/msword",
+      filename: "notes.doc"
+    }, now));
+    assert.equal(fs.existsSync(outside), false);
+    const kept = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const broken = kept.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(broken.messages.some((item) => item.type === "document" && item.document && item.document.filename === "outside.pdf" && !item.document.url), true);
+    assert.equal(broken.messages.some((item) => item.text === "still here" && item.type === "document" && item.document && !item.document.url), true);
+    assert.equal(broken.unread, 2);
+    const boom = kept.chats.find((item) => item.id === "wa:97455551414");
+    assert.equal(boom.messages[0].type, "document");
+    assert.equal(boom.messages[0].document.filename, "missing.pdf");
+    assert.equal(boom.messages[0].document.url, undefined);
+    assert.equal(boom.unread, 1);
+    const word = kept.chats.find((item) => item.id === "wa:97455551515");
+    assert.equal(word.messages[0].type, "document");
+    assert.equal(word.messages[0].text, "Document: notes.doc");
+    assert.equal(word.messages[0].document, undefined);
+    assert.equal(fetched.some((item) => item.mediaId === "word-doc"), false);
+    assert.equal(JSON.stringify(kept).includes("../outside"), false);
+
+    for (const target of [
+      "/api/media",
+      "/api/media/",
+      "/api/media/..%2f..%2foutside.pdf",
+      "/api/media/%2e%2e%2foutside.pdf",
+      "/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+      "/api/media/not-a-file",
+      fileUrl + ".txt"
+    ]) {
+      const probed = await req(port, "GET", target, null, auth);
+      assert.notEqual(probed.status, 200, target);
+      assert.equal(probed.body.includes(TINY_PDF), false, target);
+    }
+
+    const mediaRoot = path.join(dir, "media");
+    const names = fs.readdirSync(mediaRoot).filter((name) => !name.startsWith("."));
+    assert.ok(names.every((name) => /^[a-f0-9]{32}\.pdf$/.test(name)));
+    assert.equal(names.some((name) => name.includes("MEDIA") || name.includes("..")), false);
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /Attach PDF/);
+    assert.match(js, /This PDF couldn\\'t be loaded/);
+    assert.match(js, /PDF · /);
+    assert.match(css, /\.pdf-preview\[hidden\]/);
+  });
+});
+
+test("a PDF download from the Cloud API metadata url is stored without following another host", async () => {
+  let mockPort = 0;
+  const seen = [];
+  const mock = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/v27.0/okpdf1") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/invoice.pdf",
+        mime_type: "application/pdf",
+        file_size: TINY_PDF.length,
+        id: "okpdf1"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/files/invoice.pdf") {
+      assert.equal(req.headers.authorization, "Bearer unit-test-token");
+      res.writeHead(200, { "Content-Type": "application/pdf", "Content-Length": TINY_PDF.length });
+      res.end(TINY_PDF);
+      return;
+    }
+    if (req.url === "/v27.0/evilpdf") {
+      const body = JSON.stringify({ url: "https://evil.example/secret.pdf", mime_type: "application/pdf", id: "evilpdf" });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/v27.0/hugepdf") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/huge.pdf",
+        mime_type: "application/pdf",
+        file_size: 101 * 1024 * 1024,
+        id: "hugepdf"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end("no");
+  });
+  mockPort = await listen(mock);
+  try {
+    const now = Date.parse("2026-12-20T09:28:00.000Z");
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphBaseUrl: "http://127.0.0.1:" + mockPort + "/v27.0",
+      awaitBot: true,
+      catalog: [],
+      allowCatalogNetwork: false,
+      clock: () => now,
+      whatsappRequest: () => acceptedGraph("wamid.GRAPH")
+    }, async (port) => {
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      for (const [id, documentId, filename] of [
+        ["wamid.OK", "okpdf1", "from-meta.pdf"],
+        ["wamid.EVIL", "evilpdf", "blocked.pdf"],
+        ["wamid.HUGE", "hugepdf", "too-big.pdf"]
+      ]) {
+        const posted = await req(port, "POST", "/webhook", documentWebhook("97455551212", id, {
+          id: documentId,
+          mime_type: "application/pdf",
+          filename
+        }, now));
+        assert.equal(posted.status, 200);
+      }
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const messages = listed.chats[0].messages.filter((item) => item.from === "customer" && item.type === "document");
+      assert.equal(messages.length, 3);
+      const ok = messages.find((item) => item.document && item.document.filename === "from-meta.pdf");
+      assert.match(ok.document.url, /\.pdf$/);
+      assert.deepEqual((await req(port, "GET", ok.document.url, null, auth)).body, TINY_PDF);
+      assert.equal(messages.find((item) => item.document.filename === "blocked.pdf").document.url, undefined);
+      assert.equal(messages.find((item) => item.document.filename === "too-big.pdf").document.url, undefined);
+      assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+      assert.equal(JSON.stringify(listed).includes("okpdf1"), false);
+      assert.equal(seen.includes("/files/huge.pdf"), false);
+      assert.equal(seen.some((url) => url.includes("evil.example")), false);
+    });
+  } finally {
+    await close(mock);
+  }
+});
+
+test("staff can send a PDF, and text replies plus photos still work", async () => {
+  const uploads = [];
+  const sent = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    whatsappRequest: (info) => {
+      sent.push(info);
+      return acceptedGraph("wamid.OUT");
+    },
+    mediaUpload: (info) => {
+      uploads.push(info);
+      return { status: 200, body: { id: "uploaded-pdf-" + uploads.length } };
+    },
+    mediaRequest: () => ({ mimeType: "image/jpeg", bytes: TINY_JPEG })
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Do you have red roses?");
+    const auth = await session(port, "staff2", STAFF_PASSWORDS.staff2);
+    const headers = Object.assign({ "Content-Type": "application/json" }, auth);
+    const before = sent.length;
+
+    const hidden = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "quote.pdf", "Here"));
+    assert.equal(hidden.status, 401);
+    assert.equal(uploads.length, 0);
+
+    const wrongType = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "image/jpeg", "quote.pdf"), headers);
+    assert.equal(wrongType.status, 400);
+    assert.equal(JSON.parse(wrongType.body.toString("utf8")).error, "invalid_document");
+    const html = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", Buffer.from("<html>not a pdf</html>"), "application/pdf", "quote.pdf"), headers);
+    assert.equal(html.status, 400);
+    const missing = await req(port, "POST", "/api/reply-document", documentReply("wa:97455559999", TINY_PDF, "application/pdf", "quote.pdf", "Hi"), headers);
+    assert.equal(missing.status, 404);
+    const caption = "a".repeat(1025);
+    const longCaption = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "quote.pdf", caption), headers);
+    assert.equal(longCaption.status, 400);
+    assert.equal(uploads.length, 0);
+
+    const traversal = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "../../secret.pdf", "Price list <b>"), headers);
+    assert.equal(traversal.status, 200);
+    assert.deepEqual(JSON.parse(traversal.body.toString("utf8")), { ok: true });
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].url, "https://graph.facebook.com/v27.0/1441636122374099/media");
+    assert.equal(uploads[0].token, "unit-test-token");
+    assert.equal(uploads[0].mimeType, "application/pdf");
+    assert.equal(uploads[0].filename, "secret.pdf");
+    assert.deepEqual(uploads[0].bytes, TINY_PDF);
+    const pdfSend = sent.slice(before).filter((item) => item.payload && item.payload.type === "document");
+    assert.equal(pdfSend.length, 1);
+    assert.equal(pdfSend[0].payload.to, "+97455551212");
+    assert.equal(pdfSend[0].payload.document.id, "uploaded-pdf-1");
+    assert.equal(pdfSend[0].payload.document.filename, "secret.pdf");
+    assert.equal(pdfSend[0].payload.document.caption, "Price list <b>");
+
+    const photo = await req(port, "POST", "/api/reply-image", imageReply("wa:97455551212", TINY_JPEG, "image/jpeg", "On the way"), headers);
+    assert.equal(photo.status, 200);
+    const text = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), headers);
+    assert.equal(text.status, 200);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const pdfMsg = chat.messages.find((item) => item.type === "document");
+    assert.equal(pdfMsg.from, "agent");
+    assert.equal(pdfMsg.staffId, "staff2");
+    assert.equal(pdfMsg.staffName, "Rami");
+    assert.equal(pdfMsg.document.filename, "secret.pdf");
+    assert.equal(pdfMsg.document.caption, "Price list <b>");
+    assert.match(pdfMsg.document.url, /\.pdf$/);
+    const servedPdf = await req(port, "GET", pdfMsg.document.url, null, auth);
+    assert.deepEqual(servedPdf.body, TINY_PDF);
+    assert.match(servedPdf.headers["content-disposition"], /filename="secret\.pdf"/);
+    const jpegMsg = chat.messages.find((item) => item.type === "image");
+    assert.equal(jpegMsg.image.caption, "On the way");
+    assert.match(jpegMsg.image.url, /\.jpg$/);
+    assert.equal(chat.messages[chat.messages.length - 1].text, "The roses are ready.");
+    assert.equal(JSON.stringify(listed).includes("uploaded-pdf-"), false);
+    assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+    const replies = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(replies, /"staffId":"staff2"/);
+    assert.match(replies, /"filename":"secret.pdf"/);
+    assert.equal(replies.includes("uploaded-pdf-"), false);
+    assert.equal(replies.includes("unit-test-token"), false);
+
+    const method = await req(port, "GET", "/api/reply-document", null, auth);
+    assert.equal(method.status, 405);
+    const open = await req(port, "GET", "/api/reply-document");
+    assert.equal(open.status, 401);
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    assert.match(js, /\/api\/reply-document/);
+    assert.match(js, /Attach PDF/);
+    assert.match(js, /Choose a PDF file/);
+    assert.match(js, /That PDF is larger than 100 MB/);
+    assert.match(js, /The PDF was not sent/);
+    assert.match(js, /Attach photo/);
+  });
+});
+
+test("sending a PDF is refused when WhatsApp sending is not configured", async () => {
+  let uploads = 0;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    mediaUpload: () => {
+      uploads += 1;
+      return { status: 200, body: { id: "nope" } };
+    }
+  }, async (port) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Hello");
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const sent = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "quote.pdf", "Hi"), Object.assign({
+      "Content-Type": "application/json"
+    }, auth));
+    assert.equal(sent.status, 503);
+    assert.equal(JSON.parse(sent.body.toString("utf8")).error, "sending_not_configured");
+    assert.equal(uploads, 0);
+  });
+});
+
+test("the PDF media upload posts multipart bytes and then sends the document id", async () => {
+  const calls = [];
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      calls.push({
+        url: req.url,
+        type: String(req.headers["content-type"] || ""),
+        authorization: req.headers.authorization || "",
+        body
+      });
+      if (String(req.headers["content-type"] || "").startsWith("multipart/form-data")) {
+        const json = Buffer.from(JSON.stringify({ id: "local-pdf-9" }));
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": json.length });
+        res.end(json);
+        return;
+      }
+      const json = Buffer.from(JSON.stringify({ messaging_product: "whatsapp", messages: [{ id: "wamid.LOCALPDF" }] }));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": json.length });
+      res.end(json);
+    });
+  });
+  const mockPort = await listen(mock);
+  try {
+    const mediaUrl = "http://127.0.0.1:" + mockPort + "/v27.0/1441636122374099/media";
+    const messagesUrl = "http://127.0.0.1:" + mockPort + "/v27.0/1441636122374099/messages";
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphMediaUrl: mediaUrl,
+      graphMessagesUrl: messagesUrl,
+      awaitBot: true,
+      catalog: [],
+      allowCatalogNetwork: false
+    }, async (port) => {
+      await seedInbound(port, "97455551212", "wamid.IN", "Need a bouquet");
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      const sent = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "order form.pdf", "Please review"), Object.assign({
+        "Content-Type": "application/json"
+      }, auth));
+      assert.equal(sent.status, 200, sent.body.toString("utf8"));
+      const upload = calls.find((item) => item.url.endsWith("/media"));
+      assert.ok(upload);
+      assert.equal(upload.authorization, "Bearer unit-test-token");
+      assert.match(upload.type, /multipart\/form-data/);
+      assert.equal(upload.body.includes(TINY_PDF), true);
+      assert.match(upload.body.toString("latin1"), /name="messaging_product"\r\n\r\nwhatsapp/);
+      assert.match(upload.body.toString("latin1"), /name="type"\r\n\r\napplication\/pdf/);
+      assert.match(upload.body.toString("latin1"), /filename="orderform.pdf"/);
+      assert.equal(upload.body.includes("unit-test-token"), false);
+      const message = calls.filter((item) => item.url.endsWith("/messages")).map((item) => JSON.parse(item.body.toString("utf8"))).find((item) => item.type === "document");
+      assert.ok(message);
+      assert.equal(message.to, "+97455551212");
+      assert.deepEqual(message.document, { id: "local-pdf-9", filename: "order form.pdf", caption: "Please review" });
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const pdf = listed.chats[0].messages.find((item) => item.type === "document");
+      assert.equal(pdf.staffName, "Owner");
+      assert.equal(pdf.document.filename, "order form.pdf");
+      assert.equal(pdf.document.caption, "Please review");
+      assert.deepEqual((await req(port, "GET", pdf.document.url, null, auth)).body, TINY_PDF);
+      assert.equal(JSON.stringify(listed).includes("local-pdf-9"), false);
+    });
+  } finally {
+    await close(mock);
+  }
+});
+
+test("PDFs stay in the chat for shadow mode and bot mode and still mark the chat unread", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    typingIndicator: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.MODE");
+    },
+    mediaRequest: ({ kind }) => kind === "document"
+      ? { mimeType: "application/pdf", bytes: TINY_PDF }
+      : { mimeType: "image/jpeg", bytes: TINY_JPEG },
+    openaiRequest: () => modelBody(JSON.stringify({
+      messages: ["Kindly type your message so we can assist you."]
+    }))
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const day = await req(port, "POST", "/webhook", documentWebhook("97455551212", "shadow-pdf", {
+      id: "shadow-pdf",
+      mime_type: "application/pdf",
+      filename: "quote.pdf"
+    }, now));
+    assert.equal(day.status, 200);
+    assert.equal(seen.some((item) => item && (item.type === "document" || item.type === "text" || item.typing_indicator)), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    assert.equal(disk.chats["97455551212"].suggestions[0].customerText, "Document: quote.pdf");
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(shadowChat.suggestions, undefined);
+    assert.equal(shadowChat.mode, "human");
+    assert.equal(shadowChat.unread, 1);
+    const shadowPdf = shadowChat.messages.find((item) => item.type === "document");
+    assert.equal(shadowPdf.document.filename, "quote.pdf");
+    assert.match(shadowPdf.document.url, /\.pdf$/);
+    assert.deepEqual((await req(port, "GET", shadowPdf.document.url, null, staff)).body, TINY_PDF);
+
+    const off = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: false }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(off.status, 200);
+    const botPdf = await req(port, "POST", "/webhook", documentWebhook("97455551313", "bot-pdf", {
+      id: "bot-pdf",
+      mime_type: "application/pdf",
+      filename: "menu.pdf"
+    }, now));
+    assert.equal(botPdf.status, 200);
+    const botView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const live = botView.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(live.mode, "bot");
+    assert.equal(live.unread, 1);
+    const customer = live.messages.find((item) => item.from === "customer" && item.type === "document");
+    assert.ok(customer);
+    assert.match(customer.document.url, /\.pdf$/);
+    assert.ok(live.messages.some((item) => item.from === "agent"));
+    assert.equal(seen.some((item) => item && item.type === "text"), true);
+
+    const photo = await req(port, "POST", "/webhook", imageWebhook("97455551313", "still-photo", {
+      id: "still-photo",
+      mime_type: "image/jpeg",
+      caption: "Roses"
+    }, now + 1000));
+    assert.equal(photo.status, 200);
+    const afterPhoto = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const photoChat = afterPhoto.chats.find((item) => item.id === "wa:97455551313");
+    const keptPhoto = photoChat.messages.find((item) => item.type === "image" && item.image && item.image.caption === "Roses");
+    assert.ok(keptPhoto);
+    assert.match(keptPhoto.image.url, /\.jpg$/);
+    assert.deepEqual((await req(port, "GET", keptPhoto.image.url, null, staff)).body, TINY_JPEG);
+  });
+});
+
+test("a stored PDF can be recovered from the saved media id after restart", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-pdf-recover-"));
+  const now = Date.parse("2026-12-20T09:28:00.000Z");
+  const payload = JSON.parse(documentWebhook("97455555428", "wamid.OLDPDF", {
+    id: "saved-pdf-id",
+    mime_type: "application/pdf",
+    filename: "receipt.pdf"
+  }, now));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: new Date(now).toISOString(),
+    body: payload
+  }) + "\n");
+  const fetched = [];
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    allowGraphNetwork: false,
+    allowCatalogNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    awaitBot: true,
+    catalog: [],
+    clock: () => now,
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      return { mimeType: "application/pdf", bytes: TINY_PDF };
+    }
+  });
+  const port = await listen(server);
+  try {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const recovered = await waitFor(async () => {
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const chat = listed.chats.find((item) => item.id === "wa:97455555428");
+      const pdf = chat && chat.messages.find((item) => item.type === "document");
+      return pdf && pdf.document && pdf.document.url ? { listed, pdf } : null;
+    });
+    assert.ok(recovered);
+    assert.equal(recovered.pdf.document.filename, "receipt.pdf");
+    assert.match(recovered.pdf.document.url, /\.pdf$/);
+    assert.deepEqual((await req(port, "GET", recovered.pdf.document.url, null, auth)).body, TINY_PDF);
+    assert.equal(fetched.some((item) => item.mediaId === "saved-pdf-id" && item.kind === "document"), true);
+    assert.equal(JSON.stringify(recovered.listed).includes("saved-pdf-id"), false);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const TINY_MP4 = Buffer.from("AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANMbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAZAAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAnZ0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAZAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAABAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAGQAAAAAAABAAAAAAHubWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAyAAAAFABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABmW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAVlzdGJsAAAAuXN0c2QAAAAAAAAAAQAAAKlhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAQABIAAAASAAAAAAAAAABFUxhdmM2MC4zMS4xMDIgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAL2F2Y0MBQsAK/+EAF2dCwArZBCbARAAAAwAEAAADAMg8SJkgAQAFaMuDyyAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAA6NAAAOjQAAAAYc3R0cwAAAAAAAAABAAAACgAAAgAAAAAUc3RzcwAAAAAAAAABAAAAAQAAABxzdHNjAAAAAAAAAAEAAAABAAAACgAAAAEAAAA8c3RzegAAAAAAAAAAAAAACgAAAo8AAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAUc3RjbwAAAAAAAAABAAADfAAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNjAuMTYuMTAwAAAACGZyZWUAAALxbWRhdAAAAnEGBf//bdxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjQgcjMxMDggMzFlMTlmOSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjMgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxMTEgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0yIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTI1MCBrZXlpbnRfbWluPTI1IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAFmWIhAzyYoAAsLycnJ1111111111114AAAAGQZo4GeEYAAAABkGaVAZ4RgAAAAZBmmAzwjAAAAAGQZqAM8IwAAAABkGaoDPCMAAAAAZBmsAzwjAAAAAGQZrgL8IwAAAABkGbAC/CMAAAAAZBmyArwjA=", "base64");
+const TINY_3GP = Buffer.from("AAAAIGZ0eXAzZ3A2AAABADNncDZpc29taXNvMmF2YzEAAAAIZnJlZQAAAvFtZGF0AAACcQYF//9t3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzEwOCAzMWUxOWY5IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyMyAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTAgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MToweDExMSBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MCBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTIgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0wIHdlaWdodHA9MCBrZXlpbnQ9MjUwIGtleWludF9taW49MjUgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAAWZYiEDPJigACwvJycnXXXXXXXXXXXXgAAAAZBmjgZ4RgAAAAGQZpUBnhGAAAABkGaYDPCMAAAAAZBmoAzwjAAAAAGQZqgM8IwAAAABkGawDPCMAAAAAZBmuAvwjAAAAAGQZsAL8IwAAAABkGbICvCMAAAAtZtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAABkAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACYnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAABkAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAEAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAAZAAAAAAAAEAAAAAAdptZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAADIAAAAUAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAGFbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABRXN0YmwAAAClc3RzZAAAAAAAAAABAAAAlWF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQABAAEgAAABIAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY//8AAAAvYXZjQwFCwAr/4QAXZ0LACtkEJsBEAAADAAQAAAMAyDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAYc3R0cwAAAAAAAAABAAAACgAAAgAAAAAUc3RzcwAAAAAAAAABAAAAAQAAABxzdHNjAAAAAAAAAAEAAAABAAAACgAAAAEAAAA8c3RzegAAAAAAAAAAAAAACgAAAo8AAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAUc3RjbwAAAAAAAAABAAAAMA==", "base64");
+
+function videoWebhook(phone, id, video, atMs) {
+  return recentPayload(phone, id, { type: "video", video }, atMs);
+}
+
+function videoReply(id, bytes, mimeType, caption) {
+  const body = { id, mimeType, data: bytes.toString("base64") };
+  if (caption != null) body.caption = caption;
+  return JSON.stringify(body);
+}
+
+test("incoming WhatsApp videos are stored, shown, and served only to a signed-in session", async () => {
+  const fetched = [];
+  const now = Date.parse("2026-12-20T09:28:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.BOT"),
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      if (mediaId === "3gp-clip") return { mimeType: "video/3gpp", bytes: TINY_3GP };
+      if (mediaId === "bad-video") return { mimeType: "video/mp4", bytes: Buffer.from("not a video file") };
+      if (mediaId === "boom-video") throw new Error("meta down");
+      return { mimeType: "video/mp4", bytes: TINY_MP4 };
+    }
+  }, async (port, dir) => {
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const hidden = await req(port, "POST", "/webhook", videoWebhook("97455551212", "wamid.VIDEO", {
+      id: "MEDIA_ID_VIDEO",
+      mime_type: "video/mp4",
+      caption: "Bouquet clip <script>"
+    }, now));
+    assert.equal(hidden.status, 200);
+
+    const closed = await req(port, "GET", "/api/messages");
+    assert.equal(closed.status, 401);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(chat.unread, 1);
+    const video = chat.messages.find((item) => item.type === "video");
+    assert.equal(video.from, "customer");
+    assert.equal(video.text, "Video: Bouquet clip <script>");
+    assert.equal(video.video.caption, "Bouquet clip <script>");
+    assert.match(video.video.url, /^\/api\/media\/[a-f0-9]{32}\.mp4$/);
+    assert.equal(video.video.mimeType, "video/mp4");
+    const raw = JSON.stringify(listed);
+    assert.equal(raw.includes("MEDIA_ID_VIDEO"), false);
+    assert.equal(raw.includes("unit-test-token"), false);
+
+    const fileUrl = video.video.url;
+    const denied = await req(port, "GET", fileUrl);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.body.includes(TINY_MP4), false);
+    const served = await req(port, "GET", fileUrl, null, auth);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers["content-type"], "video/mp4");
+    assert.equal(served.headers["x-content-type-options"], "nosniff");
+    assert.equal(served.headers["accept-ranges"], "bytes");
+    assert.deepEqual(served.body, TINY_MP4);
+    const ranged = await req(port, "GET", fileUrl, null, Object.assign({ Range: "bytes=0-3" }, auth));
+    assert.equal(ranged.status, 206);
+    assert.deepEqual(ranged.body, TINY_MP4.subarray(0, 4));
+
+    await req(port, "POST", "/webhook", videoWebhook("97455551212", "wamid.3GP", {
+      id: "3gp-clip",
+      mime_type: "video/3gpp"
+    }, now + 1000));
+    const more = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const clip = more.chats[0].messages.find((item) => item.video && item.video.mimeType === "video/3gpp");
+    assert.match(clip.video.url, /\.3gp$/);
+    assert.equal(clip.text, "Video");
+    assert.deepEqual((await req(port, "GET", clip.video.url, null, auth)).body, TINY_3GP);
+    assert.equal(more.chats[0].unread, 2);
+    assert.equal(fetched.every((item) => item.token === "unit-test-token" && item.kind === "video"), true);
+
+    const outside = path.join(dir, "outside.mp4");
+    await req(port, "POST", "/webhook", videoWebhook("97455551313", "wamid.TRAVERSAL", {
+      id: "../outside",
+      mime_type: "video/mp4"
+    }, now));
+    await req(port, "POST", "/webhook", videoWebhook("97455551313", "wamid.BAD", {
+      id: "bad-video",
+      mime_type: "video/mp4",
+      caption: "still here"
+    }, now));
+    await req(port, "POST", "/webhook", videoWebhook("97455551414", "wamid.BOOM", {
+      id: "boom-video",
+      mime_type: "video/mp4"
+    }, now));
+    assert.equal(fs.existsSync(outside), false);
+    const kept = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const broken = kept.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(broken.messages.some((item) => item.type === "video" && item.video && !item.video.url), true);
+    const boom = kept.chats.find((item) => item.id === "wa:97455551414");
+    assert.equal(boom.messages[0].type, "video");
+    assert.equal(boom.messages[0].text, "Video");
+    assert.equal(boom.messages[0].video.url, undefined);
+    assert.equal(boom.unread, 1);
+    assert.equal(JSON.stringify(kept).includes("../outside"), false);
+
+    for (const target of [
+      "/api/media/..%2f..%2foutside.mp4",
+      "/api/media/%2e%2e%2foutside.mp4",
+      "/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4",
+      fileUrl + ".txt"
+    ]) {
+      const probed = await req(port, "GET", target, null, auth);
+      assert.notEqual(probed.status, 200, target);
+      assert.equal(probed.body.includes(TINY_MP4), false, target);
+    }
+
+    const mediaRoot = path.join(dir, "media");
+    const names = fs.readdirSync(mediaRoot).filter((name) => !name.startsWith("."));
+    assert.ok(names.every((name) => /^[a-f0-9]{32}\.(mp4|3gp)$/.test(name)));
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /Attach video/);
+    assert.match(js, /This video couldn\\'t be loaded/);
+    assert.match(js, /video class="clip"/);
+    assert.match(css, /video\.clip/);
+  });
+});
+
+test("staff can send a video, and text replies plus PDFs still work", async () => {
+  const uploads = [];
+  const sent = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    whatsappRequest: (info) => {
+      sent.push(info);
+      return acceptedGraph("wamid.OUT");
+    },
+    mediaUpload: (info) => {
+      uploads.push(info);
+      return { status: 200, body: { id: "uploaded-video-" + uploads.length } };
+    },
+    mediaRequest: () => ({ mimeType: "application/pdf", bytes: TINY_PDF })
+  }, async (port, dir) => {
+    await seedInbound(port, "97455551212", "wamid.IN", "Do you have red roses?");
+    const auth = await session(port, "staff2", STAFF_PASSWORDS.staff2);
+    const headers = Object.assign({ "Content-Type": "application/json" }, auth);
+
+    const hidden = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", TINY_MP4, "video/mp4", "Here"));
+    assert.equal(hidden.status, 401);
+    assert.equal(uploads.length, 0);
+
+    const wrongType = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", TINY_MP4, "video/webm"), headers);
+    assert.equal(wrongType.status, 400);
+    assert.equal(JSON.parse(wrongType.body.toString("utf8")).error, "invalid_video");
+    const html = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", Buffer.from("<html>not a video</html>"), "video/mp4"), headers);
+    assert.equal(html.status, 400);
+    const missing = await req(port, "POST", "/api/reply-video", videoReply("wa:97455559999", TINY_MP4, "video/mp4", "Hi"), headers);
+    assert.equal(missing.status, 404);
+    const longCaption = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", TINY_MP4, "video/mp4", "a".repeat(1025)), headers);
+    assert.equal(longCaption.status, 400);
+    assert.equal(uploads.length, 0);
+
+    const mp4 = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", TINY_MP4, "video/mp4", "On the way <b>"), headers);
+    assert.equal(mp4.status, 200);
+    const gp = await req(port, "POST", "/api/reply-video", videoReply("wa:97455551212", TINY_3GP, "video/3gpp", ""), headers);
+    assert.equal(gp.status, 200);
+    assert.equal(uploads.length, 2);
+    assert.equal(uploads[0].mimeType, "video/mp4");
+    assert.equal(uploads[0].filename, "video.mp4");
+    assert.deepEqual(uploads[0].bytes, TINY_MP4);
+    assert.equal(uploads[1].mimeType, "video/3gpp");
+    assert.equal(uploads[1].filename, "video.3gp");
+    const videoSend = sent.filter((item) => item.payload && item.payload.type === "video");
+    assert.equal(videoSend.length, 2);
+    assert.equal(videoSend[0].payload.video.id, "uploaded-video-1");
+    assert.equal(videoSend[0].payload.video.caption, "On the way <b>");
+    assert.equal(videoSend[1].payload.video.caption, undefined);
+
+    const pdf = await req(port, "POST", "/api/reply-document", documentReply("wa:97455551212", TINY_PDF, "application/pdf", "quote.pdf", "Price list"), headers);
+    assert.equal(pdf.status, 200);
+    const text = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), headers);
+    assert.equal(text.status, 200);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const mp4Msg = chat.messages.find((item) => item.type === "video" && item.video && item.video.caption === "On the way <b>");
+    assert.equal(mp4Msg.from, "agent");
+    assert.equal(mp4Msg.staffName, "Rami");
+    assert.match(mp4Msg.video.url, /\.mp4$/);
+    assert.deepEqual((await req(port, "GET", mp4Msg.video.url, null, auth)).body, TINY_MP4);
+    const gpMsg = chat.messages.find((item) => item.type === "video" && item.video && item.video.mimeType === "video/3gpp");
+    assert.match(gpMsg.video.url, /\.3gp$/);
+    assert.ok(chat.messages.some((item) => item.type === "document" && item.document && item.document.filename === "quote.pdf"));
+    assert.equal(chat.messages[chat.messages.length - 1].text, "The roses are ready.");
+    assert.equal(JSON.stringify(listed).includes("uploaded-video-"), false);
+    const replies = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(replies, /"staffName":"Rami"/);
+    assert.equal(replies.includes("uploaded-video-"), false);
+
+    const method = await req(port, "GET", "/api/reply-video", null, auth);
+    assert.equal(method.status, 405);
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    assert.match(js, /\/api\/reply-video/);
+    assert.match(js, /Choose an MP4 or 3GP video/);
+    assert.match(js, /That video is larger than 16 MB/);
+    assert.match(js, /The video was not sent/);
+    assert.match(js, /Attach PDF/);
+  });
+});
+
+test("a stored video can be recovered from the saved media id after restart", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-video-recover-"));
+  const now = Date.parse("2026-12-20T09:28:00.000Z");
+  const payload = JSON.parse(videoWebhook("97455559225", "wamid.OLDVIDEO", {
+    id: "saved-video-id",
+    mime_type: "video/mp4"
+  }, now));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: new Date(now).toISOString(),
+    body: payload
+  }) + "\n");
+  const fetched = [];
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    allowGraphNetwork: false,
+    allowCatalogNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    awaitBot: true,
+    catalog: [],
+    clock: () => now,
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      return { mimeType: "video/mp4", bytes: TINY_MP4 };
+    }
+  });
+  const port = await listen(server);
+  try {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const recovered = await waitFor(async () => {
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const chat = listed.chats.find((item) => item.id === "wa:97455559225");
+      const video = chat && chat.messages.find((item) => item.type === "video");
+      return video && video.video && video.video.url ? { listed, video } : null;
+    });
+    assert.ok(recovered);
+    assert.equal(recovered.video.text, "Video");
+    assert.match(recovered.video.video.url, /\.mp4$/);
+    assert.deepEqual((await req(port, "GET", recovered.video.video.url, null, auth)).body, TINY_MP4);
+    assert.equal(fetched.some((item) => item.mediaId === "saved-video-id" && item.kind === "video"), true);
+    assert.equal(JSON.stringify(recovered.listed).includes("saved-video-id"), false);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a stored video without a media id cannot be recovered after restart", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-video-missing-id-"));
+  const now = Date.parse("2026-12-20T09:28:00.000Z");
+  const payload = JSON.parse(videoWebhook("97455559225", "wamid.NOID", {
+    mime_type: "video/mp4"
+  }, now));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: new Date(now).toISOString(),
+    body: payload
+  }) + "\n");
+  let fetches = 0;
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    allowGraphNetwork: false,
+    allowCatalogNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    awaitBot: true,
+    catalog: [],
+    clock: () => now,
+    mediaRequest: () => {
+      fetches += 1;
+      return { mimeType: "video/mp4", bytes: TINY_MP4 };
+    }
+  });
+  const port = await listen(server);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const video = listed.chats[0].messages.find((item) => item.type === "video");
+    assert.equal(video.text, "Video");
+    assert.equal(video.video.url, undefined);
+    assert.equal(fetches, 0);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("videos stay in the chat for shadow mode and still mark the chat unread", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.MODE");
+    },
+    mediaRequest: ({ kind }) => kind === "video"
+      ? { mimeType: "video/mp4", bytes: TINY_MP4 }
+      : { mimeType: "application/pdf", bytes: TINY_PDF }
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const day = await req(port, "POST", "/webhook", videoWebhook("97455551212", "shadow-video", {
+      id: "shadow-video",
+      mime_type: "video/mp4",
+      caption: "Look"
+    }, now));
+    assert.equal(day.status, 200);
+    assert.equal(seen.some((item) => item && (item.type === "video" || item.type === "text")), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(shadowChat.unread, 1);
+    const shadowVideo = shadowChat.messages.find((item) => item.type === "video");
+    assert.equal(shadowVideo.video.caption, "Look");
+    assert.match(shadowVideo.video.url, /\.mp4$/);
+    assert.deepEqual((await req(port, "GET", shadowVideo.video.url, null, staff)).body, TINY_MP4);
+  });
+});

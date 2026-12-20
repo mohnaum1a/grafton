@@ -10,19 +10,24 @@
 // set, the inbox stays closed and stored messages are not returned.
 // POST /api/reply sends a text reply through the WhatsApp Cloud API from phone
 // number id 1441636122374099 (+974 3348 9933). POST /api/reply-image sends a
-// JPEG, PNG, or WebP photo up to 5 MB, with an optional caption. The access
-// token is WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails
-// and the inbox says sending is not configured. Replies are stored separately
-// from webhook events and record which signed-in person sent them.
+// JPEG, PNG, or WebP photo up to 5 MB, with an optional caption.
+// POST /api/reply-document sends a PDF up to 100 MB, with an optional caption
+// and the original filename. POST /api/reply-video sends an MP4 or 3GPP video
+// up to 16 MB, with an optional caption. The access token is
+// WHATSAPP_ACCESS_TOKEN. If that variable is unset, the send fails and the
+// inbox says sending is not configured. Replies are stored separately from
+// webhook events and record which signed-in person sent them.
 // Incoming image messages are downloaded with that token and stored under
 // DATA_DIR/media. Incoming audio and voice notes are downloaded the same way
-// and stored under DATA_DIR/media. GET /api/media/<file> serves a stored photo
-// or voice note only to a signed-in inbox session.
-// Chats, replies, photos, voice notes, assignments, labels, bot/human mode, unread state,
+// and stored under DATA_DIR/media. Incoming PDF documents and videos are
+// downloaded the same way and stored under DATA_DIR/media. GET /api/media/<file>
+// serves a stored photo, voice note, PDF, or video only to a signed-in inbox
+// session.
+// Chats, replies, photos, voice notes, PDFs, videos, assignments, labels, bot/human mode, unread state,
 // and that staff attribution are written under DATA_DIR (default: webhook-data
 // next to this file). Mount a persistent disk at that path on Render or the
 // files are lost on deploy. POST /api/chat updates assignment, labels, mode,
-// and read state. A new customer message, including a photo or a voice note, marks that chat
+// and read state. A new customer message, including a photo, a voice note, a PDF, or a video, marks that chat
 // unread for the whole team.
 // POST /api/chat with { read: true } marks it read. GET /api/messages does not.
 // Changing mode or read state does not send a WhatsApp message.
@@ -57,8 +62,13 @@ const MAX_REPLY_BODY = 64 * 1024;
 const MAX_OUTBOUND = 4096;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+const MAX_PDF_BYTES = 100 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 16 * 1024 * 1024;
 const MAX_IMAGE_JSON = 8 * 1024 * 1024;
+const MAX_PDF_JSON = 140 * 1024 * 1024;
+const MAX_VIDEO_JSON = 24 * 1024 * 1024;
 const MAX_CAPTION = 1024;
+const MAX_PDF_FILENAME = 120;
 const WHATSAPP_PHONE_NUMBER_ID = "1441636122374099";
 const WHATSAPP_GRAPH_VERSION = "v27.0";
 const STARTER_LABELS = ["Product question", "Order help", "Payment", "Complaint"];
@@ -261,7 +271,7 @@ function createServer(options = {}) {
       handleLogout(req, res);
       return;
     }
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || isMediaApiPath(page)) {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/reply-document" || page === "/api/reply-video" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || isMediaApiPath(page)) {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
@@ -287,8 +297,16 @@ function createServer(options = {}) {
       handleImageReply(req, res);
       return;
     }
+    if (page === "/api/reply-document") {
+      handleDocumentReply(req, res);
+      return;
+    }
+    if (page === "/api/reply-video") {
+      handleVideoReply(req, res);
+      return;
+    }
     if (isMediaApiPath(page)) {
-      sendStoredMedia(req, res, page);
+      sendStoredMedia(req, res, page, url);
       return;
     }
     if (page === "/api/shadow") {
@@ -458,7 +476,45 @@ function createServer(options = {}) {
     });
   }
 
-  function sendStoredMedia(req, res, page) {
+  function handleDocumentReply(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const actor = currentActor(req);
+    readLimitedBody(req, res, MAX_PDF_JSON, (raw) => {
+      Promise.resolve()
+        .then(() => processDocumentReply(raw, actor))
+        .then((result) => {
+          if (!res.headersSent) writeJson(res, result.status, result.body);
+        })
+        .catch(() => {
+          if (!res.headersSent) writeJson(res, 502, { error: "send_failed" });
+        });
+    });
+  }
+
+  function handleVideoReply(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("Method not allowed");
+      return;
+    }
+    const actor = currentActor(req);
+    readLimitedBody(req, res, MAX_VIDEO_JSON, (raw) => {
+      Promise.resolve()
+        .then(() => processVideoReply(raw, actor))
+        .then((result) => {
+          if (!res.headersSent) writeJson(res, result.status, result.body);
+        })
+        .catch(() => {
+          if (!res.headersSent) writeJson(res, 502, { error: "send_failed" });
+        });
+    });
+  }
+
+  function sendStoredMedia(req, res, page, url) {
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end("Method not allowed");
@@ -468,7 +524,9 @@ function createServer(options = {}) {
     const file = name ? resolveMediaPath(mediaDir, name) : "";
     const ext = name ? name.slice(name.lastIndexOf(".") + 1) : "";
     const audio = isAudioExt(ext);
-    const maxBytes = audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
+    const pdf = ext === "pdf";
+    const video = isVideoExt(ext);
+    const maxBytes = pdf ? MAX_PDF_BYTES : (video ? MAX_VIDEO_BYTES : (audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES));
     let data = null;
     if (file) {
       try {
@@ -478,8 +536,8 @@ function createServer(options = {}) {
         data = null;
       }
     }
-    const mime = data ? (audio ? sniffAudio(data) : sniffImage(data)) : "";
-    const expected = audio ? mimeForAudioExt(ext) : mimeForExt(ext);
+    const mime = data ? (pdf ? sniffPdf(data) : (video ? sniffVideo(data) : (audio ? sniffAudio(data) : sniffImage(data)))) : "";
+    const expected = pdf ? "application/pdf" : (video ? mimeForVideoExt(ext) : (audio ? mimeForAudioExt(ext) : mimeForExt(ext)));
     if (!data || !mime || mime !== expected) {
       const missing = "Not found";
       res.writeHead(404, {
@@ -491,14 +549,16 @@ function createServer(options = {}) {
       else res.end(missing);
       return;
     }
+    const downloadName = pdf ? storedPdfFilename(name.slice(0, 32)) : ((video ? "video." : (audio ? "voice." : "photo.")) + ext);
+    const asAttachment = pdf && url && url.searchParams && url.searchParams.get("download") === "1";
     const headers = {
       "Content-Type": mime,
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
-      "Content-Disposition": "inline; filename=\"" + (audio ? "voice." : "photo.") + ext + "\""
+      "Content-Disposition": (asAttachment ? "attachment" : "inline") + "; filename=\"" + downloadName + "\""
     };
-    if (audio) headers["Accept-Ranges"] = "bytes";
-    const range = audio ? parseByteRange(req.headers.range, data.length) : null;
+    if (audio || video) headers["Accept-Ranges"] = "bytes";
+    const range = (audio || video) ? parseByteRange(req.headers.range, data.length) : null;
     if (range && range.unsatisfiable) {
       res.writeHead(416, Object.assign({}, headers, {
         "Content-Range": "bytes */" + data.length,
@@ -663,6 +723,192 @@ function createServer(options = {}) {
       return { status: 500, body: { error: "store_failed" } };
     }
     return { status: 200, body: { ok: true } };
+  }
+
+  async function processDocumentReply(raw, actor) {
+    if (!actor) return { status: 401, body: { error: "unauthorized" } };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { status: 400, body: { error: "invalid_document" } };
+    }
+    const obj = asObject(parsed);
+    if (!obj) return { status: 400, body: { error: "invalid_document" } };
+    const phone = phoneFromChatId(obj.id);
+    const caption = cleanOutbound(typeof obj.caption === "string" ? obj.caption : "");
+    if (!phone || caption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+    const filename = safePdfFilename(typeof obj.filename === "string" ? obj.filename : "") || "document.pdf";
+    const bytes = decodePdfBase64(obj.data);
+    const mimeType = bytes ? sniffPdf(bytes) : "";
+    const claimedRaw = typeof obj.mimeType === "string" ? obj.mimeType.trim() : "";
+    const claimed = normalizePdfMime(claimedRaw);
+    if (claimedRaw && !claimed) return { status: 400, body: { error: "invalid_document" } };
+    if (!bytes || !mimeType || (claimed && claimed !== mimeType)) {
+      if (typeof obj.data === "string" && obj.data.replace(/\s/g, "").length > Math.ceil(MAX_PDF_BYTES * 4 / 3) + 8) {
+        return { status: 400, body: { error: "document_too_large" } };
+      }
+      return { status: 400, body: { error: "invalid_document" } };
+    }
+    const token = configuredAccessToken();
+    if (!token) return { status: 503, body: { error: "sending_not_configured" } };
+    if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
+
+    let uploadedId = "";
+    try {
+      const uploaded = await deliverMediaUpload(token, {
+        bytes,
+        mimeType,
+        filename
+      });
+      uploadedId = acceptedMediaId(uploaded);
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
+
+    const document = { id: uploadedId, filename };
+    if (caption) document.caption = caption;
+    let delivered;
+    try {
+      delivered = await deliverWhatsApp(token, {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: "+" + phone,
+        type: "document",
+        document
+      });
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!acceptedWhatsApp(delivered)) return { status: 502, body: { error: "send_failed" } };
+
+    try {
+      const stored = writePdfFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
+      if (!stored) return { status: 500, body: { error: "store_failed" } };
+      fs.appendFileSync(repliesFile, JSON.stringify({
+        sentAt: new Date().toISOString(),
+        phone,
+        text: caption ? "PDF: " + caption : "PDF: " + filename,
+        link: false,
+        type: "document",
+        mediaKey: stored.key,
+        mimeType,
+        filename,
+        caption,
+        staffId: actor.id,
+        staffName: actor.name
+      }) + "\n");
+    } catch (err) {
+      return { status: 500, body: { error: "store_failed" } };
+    }
+    return { status: 200, body: { ok: true } };
+  }
+
+  async function processVideoReply(raw, actor) {
+    if (!actor) return { status: 401, body: { error: "unauthorized" } };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { status: 400, body: { error: "invalid_video" } };
+    }
+    const obj = asObject(parsed);
+    if (!obj) return { status: 400, body: { error: "invalid_video" } };
+    const phone = phoneFromChatId(obj.id);
+    const caption = cleanOutbound(typeof obj.caption === "string" ? obj.caption : "");
+    if (!phone || caption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+    const bytes = decodeVideoBase64(obj.data);
+    const mimeType = bytes ? sniffVideo(bytes) : "";
+    const claimedRaw = typeof obj.mimeType === "string" ? obj.mimeType.trim() : "";
+    const claimed = normalizeVideoMime(claimedRaw);
+    if (claimedRaw && !claimed) return { status: 400, body: { error: "invalid_video" } };
+    if (!bytes || !mimeType || (claimed && claimed !== mimeType)) {
+      if (typeof obj.data === "string" && obj.data.replace(/\s/g, "").length > Math.ceil(MAX_VIDEO_BYTES * 4 / 3) + 8) {
+        return { status: 400, body: { error: "video_too_large" } };
+      }
+      return { status: 400, body: { error: "invalid_video" } };
+    }
+    const token = configuredAccessToken();
+    if (!token) return { status: 503, body: { error: "sending_not_configured" } };
+    if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
+
+    let uploadedId = "";
+    try {
+      const uploaded = await deliverMediaUpload(token, {
+        bytes,
+        mimeType,
+        filename: "video." + extForVideoMime(mimeType)
+      });
+      uploadedId = acceptedMediaId(uploaded);
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
+
+    const video = { id: uploadedId };
+    if (caption) video.caption = caption;
+    let delivered;
+    try {
+      delivered = await deliverWhatsApp(token, {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: "+" + phone,
+        type: "video",
+        video
+      });
+    } catch (err) {
+      return { status: 502, body: { error: "send_failed" } };
+    }
+    if (!acceptedWhatsApp(delivered)) return { status: 502, body: { error: "send_failed" } };
+
+    try {
+      const stored = writeVideoFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
+      if (!stored) return { status: 500, body: { error: "store_failed" } };
+      fs.appendFileSync(repliesFile, JSON.stringify({
+        sentAt: new Date().toISOString(),
+        phone,
+        text: caption ? "Video: " + caption : "Video",
+        link: false,
+        type: "video",
+        mediaKey: stored.key,
+        mimeType,
+        caption,
+        staffId: actor.id,
+        staffName: actor.name
+      }) + "\n");
+    } catch (err) {
+      return { status: 500, body: { error: "store_failed" } };
+    }
+    return { status: 200, body: { ok: true } };
+  }
+
+  function storedPdfFilename(key) {
+    if (typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return "document.pdf";
+    try {
+      for (const line of loadTailLines(repliesFile)) {
+        const reply = parseReplyLine(line);
+        if (reply && reply.type === "document" && reply.mediaKey === key && reply.filename) {
+          return safePdfFilename(reply.filename) || "document.pdf";
+        }
+      }
+      for (const line of loadTailLines(eventsFile)) {
+        const parsed = parseLine(line);
+        if (!parsed) continue;
+        for (const value of valuesOf(parsed.body)) {
+          if (!Array.isArray(value.messages)) continue;
+          for (const msg of value.messages) {
+            const item = messageItem(msg, parsed.receivedAt, new Set());
+            if (item && item.type === "document" && item.mediaKey === key && item.filename) {
+              return safePdfFilename(item.filename) || "document.pdf";
+            }
+          }
+        }
+      }
+    } catch (err) {
+      return "document.pdf";
+    }
+    return "document.pdf";
   }
 
   function knownInboundPhone(phone) {
@@ -1187,6 +1433,16 @@ function createServer(options = {}) {
     } catch (err) {
       console.error("audio save failed");
     }
+    try {
+      await persistInboundDocuments(items);
+    } catch (err) {
+      console.error("document save failed");
+    }
+    try {
+      await persistInboundVideos(items);
+    } catch (err) {
+      console.error("video save failed");
+    }
     const groups = new Map();
     for (const item of items) {
       if (!groups.has(item.phone)) groups.set(item.phone, []);
@@ -1235,6 +1491,8 @@ function createServer(options = {}) {
         const type = safeType(obj.type);
         const image = type === "image" ? asObject(obj.image) : null;
         const audio = type === "audio" ? asObject(obj.audio) : null;
+        const document = type === "document" ? asObject(obj.document) : null;
+        const video = type === "video" ? asObject(obj.video) : null;
         const text = clip(messageText(obj), 2000);
         const t = messageTime(obj, receivedAt);
         items.push({
@@ -1245,7 +1503,10 @@ function createServer(options = {}) {
           t,
           imageId: image ? clip(image.id, 200) : "",
           audioId: audio ? clip(audio.id, 200) : "",
-          mimeType: image ? clip(image.mime_type, 80) : (audio ? clip(audio.mime_type, 80) : "")
+          documentId: document ? clip(document.id, 200) : "",
+          videoId: video ? clip(video.id, 200) : "",
+          filename: document ? clip(document.filename, MAX_PDF_FILENAME) : "",
+          mimeType: image ? clip(image.mime_type, 80) : (audio ? clip(audio.mime_type, 80) : (document ? clip(document.mime_type, 80) : (video ? clip(video.mime_type, 80) : "")))
         });
       }
     }
@@ -1624,11 +1885,89 @@ function createServer(options = {}) {
     return writeAudioFile(mediaDir, key, fetched.bytes, fetched.mimeType);
   }
 
+  async function persistInboundDocuments(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || item.type !== "document" || !item.documentId) continue;
+      if (!isPdfDocument(item.mimeType, item.filename)) continue;
+      try {
+        await ensureInboundDocument(item);
+      } catch (err) {
+        console.error("document save failed");
+      }
+    }
+  }
+
+  async function persistStoredDocuments() {
+    const items = [];
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      items.push(...inboundMessages(parsed.body, parsed.receivedAt));
+    }
+    await persistInboundDocuments(items);
+  }
+
+  async function ensureInboundDocument(item) {
+    if (!item || !safeMediaId(item.documentId)) return null;
+    if (!isPdfDocument(item.mimeType, item.filename)) return null;
+    const key = mediaKeyFor(item.documentId);
+    const existing = findStoredPdf(mediaDir, key);
+    if (existing) return existing;
+    const token = configuredAccessToken();
+    if (!token) return null;
+    const fetched = await fetchWhatsAppMedia(item.documentId, token, item.mimeType, "document");
+    if (!fetched) return null;
+    return writePdfFile(mediaDir, key, fetched.bytes, fetched.mimeType);
+  }
+
+  async function persistInboundVideos(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || item.type !== "video" || !item.videoId) continue;
+      try {
+        await ensureInboundVideo(item);
+      } catch (err) {
+        console.error("video save failed");
+      }
+    }
+  }
+
+  async function persistStoredVideos() {
+    const items = [];
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      items.push(...inboundMessages(parsed.body, parsed.receivedAt));
+    }
+    await persistInboundVideos(items);
+  }
+
+  async function ensureInboundVideo(item) {
+    if (!item || !safeMediaId(item.videoId)) return null;
+    const key = mediaKeyFor(item.videoId);
+    const existing = findStoredVideo(mediaDir, key);
+    if (existing) return existing;
+    const token = configuredAccessToken();
+    if (!token) return null;
+    const fetched = await fetchWhatsAppMedia(item.videoId, token, item.mimeType, "video");
+    if (!fetched) return null;
+    return writeVideoFile(mediaDir, key, fetched.bytes, fetched.mimeType);
+  }
+
   async function fetchWhatsAppMedia(mediaId, token, mimeHint, kind) {
     const audio = kind === "audio";
+    const pdf = kind === "document";
+    const video = kind === "video";
     if (!safeMediaId(mediaId) || !token) return null;
     if (typeof options.mediaRequest === "function") {
-      const media = await options.mediaRequest({ mediaId, token, kind: audio ? "audio" : "image" });
+      const media = await options.mediaRequest({
+        mediaId,
+        token,
+        kind: video ? "video" : (pdf ? "document" : (audio ? "audio" : "image"))
+      });
+      if (video) return normalizeFetchedVideo(media, mimeHint);
+      if (pdf) return normalizeFetchedPdf(media, mimeHint);
       return audio ? normalizeFetchedAudio(media, mimeHint) : normalizeFetchedMedia(media, mimeHint);
     }
     if (options.allowGraphNetwork === false) return null;
@@ -1637,15 +1976,19 @@ function createServer(options = {}) {
     const meta = await getJson(metaUrl, token);
     const remote = meta && meta.body && typeof meta.body.url === "string" ? meta.body.url : "";
     if (!remote || !downloadableMediaUrl(remote, Boolean(localGraph))) return null;
-    const maxBytes = audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
+    const maxBytes = pdf ? MAX_PDF_BYTES : (video ? MAX_VIDEO_BYTES : (audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES));
     const declared = Number(meta.body && meta.body.file_size);
     if (Number.isFinite(declared) && declared > maxBytes) return null;
-    const file = await getBytes(remote, token, maxBytes, Boolean(localGraph), audio ? 20000 : 10000);
+    const file = await getBytes(remote, token, maxBytes, Boolean(localGraph), pdf || video ? 60000 : (audio ? 20000 : 10000));
     if (!file || !file.length || file.length > maxBytes) return null;
-    const mimeType = audio ? sniffAudio(file) : sniffImage(file);
-    const claimed = audio
-      ? normalizeAudioMime(mimeHint || (meta.body && meta.body.mime_type))
-      : normalizeImageMime(mimeHint || (meta.body && meta.body.mime_type));
+    const mimeType = pdf ? sniffPdf(file) : (video ? sniffVideo(file) : (audio ? sniffAudio(file) : sniffImage(file)));
+    const claimed = pdf
+      ? normalizePdfMime(mimeHint || (meta.body && meta.body.mime_type))
+      : (video
+        ? normalizeVideoMime(mimeHint || (meta.body && meta.body.mime_type))
+        : (audio
+          ? normalizeAudioMime(mimeHint || (meta.body && meta.body.mime_type))
+          : normalizeImageMime(mimeHint || (meta.body && meta.body.mime_type))));
     if (!mimeType || (claimed && claimed !== mimeType)) return null;
     return { bytes: file, mimeType };
   }
@@ -1845,6 +2188,12 @@ function createServer(options = {}) {
   if (options.recoverStoredMedia !== false) {
     persistStoredAudio().catch(() => {
       console.error("audio save failed");
+    });
+    persistStoredDocuments().catch(() => {
+      console.error("document save failed");
+    });
+    persistStoredVideos().catch(() => {
+      console.error("video save failed");
     });
   }
   const nudgeTimer = setInterval(() => {
@@ -2132,13 +2481,14 @@ function replyItems(lines, inboundByPhone) {
     const item = {
       phone: reply.phone,
       text: reply.text,
-      type: reply.type === "image" ? "image" : "text",
+      type: reply.type === "image" ? "image" : (reply.type === "document" ? "document" : (reply.type === "video" ? "video" : "text")),
       t: reply.t,
       link: reply.link,
       from: "agent"
     };
     if (reply.mediaKey) item.mediaKey = reply.mediaKey;
     if (typeof reply.caption === "string") item.caption = reply.caption;
+    if (typeof reply.filename === "string") item.filename = reply.filename;
     if (reply.staffId) item.staffId = reply.staffId;
     if (reply.staffName) item.staffName = reply.staffName;
     items.push(item);
@@ -2175,6 +2525,23 @@ function parseReplyLine(line) {
       result.type = "image";
       result.mediaKey = key;
       result.caption = captionFromImageText(text);
+    }
+  }
+  if (obj.type === "document") {
+    const key = typeof obj.mediaKey === "string" ? obj.mediaKey : "";
+    if (/^[a-f0-9]{32}$/.test(key)) {
+      result.type = "document";
+      result.mediaKey = key;
+      result.filename = safePdfFilename(typeof obj.filename === "string" ? obj.filename : "") || "document.pdf";
+      result.caption = typeof obj.caption === "string" ? clip(obj.caption, MAX_CAPTION) : captionFromPdfText(text);
+    }
+  }
+  if (obj.type === "video") {
+    const key = typeof obj.mediaKey === "string" ? obj.mediaKey : "";
+    if (/^[a-f0-9]{32}$/.test(key)) {
+      result.type = "video";
+      result.mediaKey = key;
+      result.caption = typeof obj.caption === "string" ? clip(obj.caption, MAX_CAPTION) : captionFromVideoText(text);
     }
   }
   return result;
@@ -2287,6 +2654,23 @@ function messageItem(msg, receivedAt, seen) {
     const mediaId = clip(audio && audio.id, 200);
     if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
   }
+  if (type === "document") {
+    const doc = asObject(obj.document);
+    const mediaId = clip(doc && doc.id, 200);
+    const mimeType = clip(doc && doc.mime_type, 80);
+    const filename = clip(doc && doc.filename, MAX_PDF_FILENAME);
+    if (isPdfDocument(mimeType, filename)) {
+      item.filename = safePdfFilename(filename) || "document.pdf";
+      item.caption = clip(doc && doc.caption, 2000);
+      if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
+    }
+  }
+  if (type === "video") {
+    const video = asObject(obj.video);
+    const mediaId = clip(video && video.id, 200);
+    item.caption = clip(video && video.caption, 2000);
+    if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
+  }
   return item;
 }
 
@@ -2300,7 +2684,10 @@ function messageText(msg) {
     const doc = asObject(msg.document);
     const caption = clip(doc && doc.caption, 2000);
     if (caption) return caption;
-    const filename = clip(doc && doc.filename, 80);
+    const rawName = clip(doc && doc.filename, MAX_PDF_FILENAME);
+    const filename = isPdfDocument(doc && doc.mime_type, rawName)
+      ? (safePdfFilename(rawName) || "document.pdf")
+      : safeDocumentFilename(rawName);
     return filename ? "Document: " + filename : "Document";
   }
   if (type === "sticker") return "Sticker";
@@ -2612,7 +2999,43 @@ function publicMessage(item, mediaDir) {
     }
     out.audio = audio;
   }
+  if (item.type === "video") {
+    const caption = typeof item.caption === "string" ? item.caption : captionFromVideoText(item.text);
+    const video = { caption };
+    const stored = mediaDir && item.mediaKey ? findStoredVideo(mediaDir, item.mediaKey) : null;
+    if (stored) {
+      video.url = "/api/media/" + stored.name;
+      video.mimeType = stored.mimeType;
+    }
+    out.video = video;
+  }
+  if (item.type === "document" && (item.mediaKey || item.filename)) {
+    const filename = safePdfFilename(item.filename) || "document.pdf";
+    const caption = typeof item.caption === "string" ? item.caption : captionFromPdfText(item.text);
+    const document = { filename, caption };
+    const stored = mediaDir && item.mediaKey ? findStoredPdf(mediaDir, item.mediaKey) : null;
+    if (stored) {
+      document.url = "/api/media/" + stored.name;
+      document.mimeType = stored.mimeType;
+    }
+    out.document = document;
+  }
   return out;
+}
+
+function captionFromVideoText(text) {
+  const value = typeof text === "string" ? text : "";
+  if (value === "Video") return "";
+  if (value.startsWith("Video: ")) return value.slice(7);
+  return "";
+}
+
+function captionFromPdfText(text) {
+  const value = typeof text === "string" ? text : "";
+  if (value === "PDF" || value === "Document") return "";
+  if (value.startsWith("PDF: ")) return value.slice(5);
+  if (value.startsWith("Document: ")) return "";
+  return "";
 }
 
 function captionFromImageText(text) {
@@ -2627,7 +3050,7 @@ function isMediaApiPath(page) {
 }
 
 function mediaFileName(page) {
-  const match = /^\/api\/media\/([a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr))$/.exec(page || "");
+  const match = /^\/api\/media\/([a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr|pdf|mp4|3gp))$/.exec(page || "");
   return match ? match[1] : "";
 }
 
@@ -2695,7 +3118,7 @@ function normalizeFetchedMedia(media, mimeHint) {
 }
 
 function resolveMediaPath(mediaDir, name) {
-  if (typeof name !== "string" || !/^[a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr)$/.test(name)) return "";
+  if (typeof name !== "string" || !/^[a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr|pdf|mp4|3gp)$/.test(name)) return "";
   const root = path.resolve(mediaDir);
   const file = path.resolve(root, name);
   const rel = path.relative(root, file);
@@ -2989,10 +3412,232 @@ function postWhatsApp(urlString, token, payload, allowNetwork) {
   });
 }
 
+function isPdfDocument(mimeType, filename) {
+  if (normalizePdfMime(mimeType) === "application/pdf") return true;
+  const name = typeof filename === "string" ? filename.trim().toLowerCase() : "";
+  return name.endsWith(".pdf");
+}
+
+function normalizePdfMime(value) {
+  const mime = typeof value === "string" ? value.toLowerCase().split(";")[0].trim() : "";
+  if (mime === "application/pdf" || mime === "application/x-pdf") return "application/pdf";
+  return "";
+}
+
+function sniffPdf(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 5) return "";
+  if (bytes.toString("latin1", 0, 4) === "%PDF") return "application/pdf";
+  return "";
+}
+
+function safeDocumentFilename(value) {
+  if (typeof value !== "string") return "";
+  let name = value.replace(/[\u0000-\u001F\u007F]/g, "").replace(/\\/g, "/");
+  name = name.split("/").pop() || "";
+  name = name.replace(/^\.+/, "").trim();
+  name = name.replace(/[^A-Za-z0-9._ ()+-]/g, "_");
+  if (!name || name === "." || name === "..") return "";
+  return name.length > MAX_PDF_FILENAME ? name.slice(0, MAX_PDF_FILENAME) : name;
+}
+
+function safePdfFilename(value) {
+  if (typeof value !== "string") return "";
+  let name = value.replace(/[\u0000-\u001F\u007F]/g, "").replace(/\\/g, "/");
+  name = name.split("/").pop() || "";
+  name = name.replace(/^\.+/, "").trim();
+  name = name.replace(/[^A-Za-z0-9._ ()+-]/g, "_");
+  if (!name || name === "." || name === "..") return "";
+  if (!/\.pdf$/i.test(name)) name += ".pdf";
+  if (name.length > MAX_PDF_FILENAME) {
+    const ext = ".pdf";
+    name = name.slice(0, MAX_PDF_FILENAME - ext.length).replace(/\.+$/, "") + ext;
+  }
+  return name;
+}
+
+function decodePdfBase64(value) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/\s/g, "");
+  if (!clean || clean.length > MAX_PDF_JSON || clean.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const bytes = Buffer.from(clean, "base64");
+  if (!bytes.length || bytes.length > MAX_PDF_BYTES || !sniffPdf(bytes)) return null;
+  return bytes;
+}
+
+function normalizeFetchedPdf(media, mimeHint) {
+  if (!media || typeof media !== "object") return null;
+  let bytes = null;
+  if (Buffer.isBuffer(media.bytes)) bytes = media.bytes;
+  else if (typeof media.base64 === "string" && media.base64) bytes = decodePdfBase64(media.base64);
+  if (!bytes || bytes.length > MAX_PDF_BYTES) return null;
+  const mimeType = sniffPdf(bytes);
+  const claimed = normalizePdfMime(media.mimeType || mimeHint);
+  if (!mimeType || (claimed && claimed !== mimeType)) return null;
+  return { bytes, mimeType };
+}
+
+function findStoredPdf(mediaDir, key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  const name = key + ".pdf";
+  const file = resolveMediaPath(mediaDir, name);
+  if (!file) return null;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size < 5 || stat.size > MAX_PDF_BYTES) return null;
+    const sample = Buffer.alloc(8);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, sample, 0, 8, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (sniffPdf(sample) !== "application/pdf") return null;
+    return { key, name, file, mimeType: "application/pdf", size: stat.size };
+  } catch (err) {
+    return null;
+  }
+}
+
+function writePdfFile(mediaDir, key, bytes, mimeType) {
+  if (mimeType !== "application/pdf" || typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_PDF_BYTES) return null;
+  if (sniffPdf(bytes) !== mimeType) return null;
+  const existing = findStoredPdf(mediaDir, key);
+  if (existing) return existing;
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const name = key + ".pdf";
+  const file = resolveMediaPath(mediaDir, name);
+  if (!file) return null;
+  const tmp = path.join(path.resolve(mediaDir), "." + key + "-" + crypto.randomBytes(4).toString("hex") + ".tmp");
+  const rel = path.relative(path.resolve(mediaDir), tmp);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  try {
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (ignore) {}
+    return null;
+  }
+  return { key, name, file, mimeType, size: bytes.length };
+}
+
+function isVideoExt(ext) {
+  return ext === "mp4" || ext === "3gp";
+}
+
+function normalizeVideoMime(value) {
+  const mime = typeof value === "string" ? value.toLowerCase().split(";")[0].trim() : "";
+  if (mime === "video/mp4") return "video/mp4";
+  if (mime === "video/3gpp" || mime === "video/3gp") return "video/3gpp";
+  return "";
+}
+
+function extForVideoMime(mime) {
+  if (mime === "video/mp4") return "mp4";
+  if (mime === "video/3gpp") return "3gp";
+  return "";
+}
+
+function mimeForVideoExt(ext) {
+  if (ext === "mp4") return "video/mp4";
+  if (ext === "3gp") return "video/3gpp";
+  return "";
+}
+
+function sniffVideo(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return "";
+  if (bytes.toString("ascii", 4, 8) !== "ftyp") return "";
+  const brand = bytes.toString("ascii", 8, 12).toLowerCase();
+  if (brand.indexOf("3gp") === 0 || brand.indexOf("3g2") === 0) return "video/3gpp";
+  return "video/mp4";
+}
+
+function decodeVideoBase64(value) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/\s/g, "");
+  if (!clean || clean.length > MAX_VIDEO_JSON || clean.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const bytes = Buffer.from(clean, "base64");
+  if (!bytes.length || bytes.length > MAX_VIDEO_BYTES || !sniffVideo(bytes)) return null;
+  return bytes;
+}
+
+function normalizeFetchedVideo(media, mimeHint) {
+  if (!media || typeof media !== "object") return null;
+  let bytes = null;
+  if (Buffer.isBuffer(media.bytes)) bytes = media.bytes;
+  else if (typeof media.base64 === "string" && media.base64) bytes = decodeVideoBase64(media.base64);
+  if (!bytes || bytes.length > MAX_VIDEO_BYTES) return null;
+  const mimeType = sniffVideo(bytes);
+  const claimed = normalizeVideoMime(media.mimeType || mimeHint);
+  if (!mimeType || (claimed && claimed !== mimeType)) return null;
+  return { bytes, mimeType };
+}
+
+function findStoredVideo(mediaDir, key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  for (const ext of ["mp4", "3gp"]) {
+    const name = key + "." + ext;
+    const file = resolveMediaPath(mediaDir, name);
+    if (!file) continue;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size < 12 || stat.size > MAX_VIDEO_BYTES) continue;
+      const sample = Buffer.alloc(12);
+      const fd = fs.openSync(file, "r");
+      try {
+        fs.readSync(fd, sample, 0, 12, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const mimeType = mimeForVideoExt(ext);
+      if (sniffVideo(sample) !== mimeType) continue;
+      return { key, name, file, mimeType, size: stat.size };
+    } catch (err) {
+      // Try the next extension. A missing file is not an error for the inbox.
+    }
+  }
+  return null;
+}
+
+function writeVideoFile(mediaDir, key, bytes, mimeType) {
+  const ext = extForVideoMime(mimeType);
+  if (!ext || typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_VIDEO_BYTES) return null;
+  if (sniffVideo(bytes) !== mimeType) return null;
+  const existing = findStoredVideo(mediaDir, key);
+  if (existing && existing.mimeType === mimeType) return existing;
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const name = key + "." + ext;
+  const file = resolveMediaPath(mediaDir, name);
+  if (!file) return null;
+  const tmp = path.join(path.resolve(mediaDir), "." + key + "-" + crypto.randomBytes(4).toString("hex") + ".tmp");
+  const rel = path.relative(path.resolve(mediaDir), tmp);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  try {
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, file);
+    for (const other of ["mp4", "3gp"]) {
+      if (other === ext) continue;
+      const stale = resolveMediaPath(mediaDir, key + "." + other);
+      if (!stale) continue;
+      try { fs.unlinkSync(stale); } catch (ignore) {}
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (ignore) {}
+    return null;
+  }
+  return { key, name, file, mimeType, size: bytes.length };
+}
+
 function postWhatsAppMedia(urlString, token, file, allowNetwork) {
   if (allowNetwork === false) return Promise.reject(new Error("graph network disabled"));
-  if (!file || !Buffer.isBuffer(file.bytes) || !normalizeImageMime(file.mimeType)) {
-    return Promise.reject(new Error("invalid image"));
+  const image = file && normalizeImageMime(file.mimeType);
+  const pdf = file && normalizePdfMime(file.mimeType);
+  const video = file && normalizeVideoMime(file.mimeType);
+  if (!file || !Buffer.isBuffer(file.bytes) || (!image && !pdf && !video)) {
+    return Promise.reject(new Error("invalid media"));
   }
   const encoded = encodeMultipart([
     ["messaging_product", "whatsapp"],
@@ -3004,7 +3649,7 @@ function postWhatsAppMedia(urlString, token, file, allowNetwork) {
       "Content-Type": "multipart/form-data; boundary=" + encoded.boundary
     },
     body: encoded.body,
-    timeout: 20000,
+    timeout: pdf || video ? 60000 : 20000,
     maxBytes: MAX_BODY
   }).then((result) => {
     if (!result) return { status: 0, body: null };
