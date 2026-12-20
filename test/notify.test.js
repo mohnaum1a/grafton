@@ -153,3 +153,25 @@ test("a customer PDF chimes once, including when the file url arrives later", ()
   ]);
   assert.equal(notify.hasNewCustomerMessage(pdf, withUrl), false);
 });
+
+test("a customer video chimes once, including when the player url arrives later", () => {
+  const open = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Hello", t: 10 }])
+  ]);
+  const video = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "video", text: "Video", t: 20 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, video), true);
+  assert.equal(notify.hasNewCustomerMessage(video, video), false);
+
+  const withUrl = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "video", text: "Video", t: 20, video: { url: "/api/media/abc.mp4", mimeType: "video/mp4" } }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(video, withUrl), false);
+});
