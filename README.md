@@ -6,7 +6,7 @@ Inbox for WhatsApp messages sent to +974 3348 9933.
 node server.js
 ```
 
-The inbox page, `GET /api/messages`, `POST /api/reply`, and `POST /api/chat` require a session from the sign-in page. `GET /webhook` and `POST /webhook` stay public, as do `/privacy`, `/data-deletion`, `/icon.png`, and `/login`.
+The inbox page, `GET /api/messages`, `POST /api/reply`, `POST /api/reply-image`, `POST /api/reply-document`, and `POST /api/chat` require a session from the sign-in page. `GET /webhook` and `POST /webhook` stay public, as do `/privacy`, `/data-deletion`, `/icon.png`, and `/login`.
 
 ## Sign-in
 
@@ -29,7 +29,7 @@ Set these in the host environment. Do not commit the password, staff passwords, 
 - `STAFF_1_NAME`, `STAFF_2_NAME`, `STAFF_3_NAME`, `STAFF_4_NAME` — optional display names. Defaults are Ironman, Aquaman, Wolverine, and Hulk.
 - `WHATSAPP_ACCESS_TOKEN` — WhatsApp Cloud API token used to send replies from phone number id `1441636122374099`. If unset, incoming messages still arrive and the inbox says sending is not configured.
 - `WEBHOOK_VERIFY_TOKEN` — Meta webhook verify token. If unset, the server reads `.webhook-verify-token`.
-- `DATA_DIR` — directory for chats, replies, photos, voice notes, assignments, labels, Bot/Human mode, unread chats, and staff attribution. See below.
+- `DATA_DIR` — directory for chats, replies, photos, voice notes, PDFs, assignments, labels, Bot/Human mode, unread chats, and staff attribution. See below.
 - `OPENAI_API_KEY` — used only when a WhatsApp chat is in Bot mode. If empty, automatic replies stay quiet and the inbox and manual replies still work.
 - `OPENAI_MODEL` — optional. If empty, automatic replies use `gpt-6.1-terra`.
 
@@ -39,7 +39,7 @@ The server writes these files under `DATA_DIR`:
 
 - `events.jsonl` — incoming WhatsApp deliveries
 - `replies.jsonl` — outbound replies, including which person sent each one
-- `media/` — photos received from customers, photos sent from the inbox, and voice notes received from customers. The files stay here after Meta's temporary media links expire
+- `media/` — photos received from customers, photos sent from the inbox, voice notes received from customers, and PDF files received or sent from the inbox. The files stay here after Meta's temporary media links expire
 - `inbox-state.json` — assignment, labels, Bot/Human mode, takeover notes, and which WhatsApp chats are still unread
 - `sessions.json` — signed-in sessions, so Sign out can end one session without removing chats
 
@@ -55,10 +55,11 @@ Set `DATA_DIR=/var/data`. The app creates the three files inside that directory.
 
 ## Team inbox
 
-- A new customer WhatsApp message, including a photo or a voice note, marks that chat unread for the whole team. The chat list shows the unread count and bold text until someone clicks that chat. Opening it marks the chat read for everyone. Another customer message marks it unread again. Staff replies and system messages do not. Loading or refreshing the inbox does not select a chat and does not mark one read. The choice is stored in `inbox-state.json`.
+- A new customer WhatsApp message, including a photo, a voice note, or a PDF, marks that chat unread for the whole team. The chat list shows the unread count and bold text until someone clicks that chat. Opening it marks the chat read for everyone. Another customer message marks it unread again. Staff replies and system messages do not. Loading or refreshing the inbox does not select a chat and does not mark one read. The choice is stored in `inbox-state.json`.
 - A customer photo is downloaded with `WHATSAPP_ACCESS_TOKEN` and stored under `DATA_DIR/media`. The thread shows it inline, with the caption underneath. Click the photo to open it full size. The chat list shows `📷 Photo`, or `📷` plus the caption. If the download fails, the message still stays in the chat. `GET /api/media/<file>` requires a signed-in session.
 - A customer audio message or voice note is downloaded with `WHATSAPP_ACCESS_TOKEN` and stored under `DATA_DIR/media`. The thread shows an audio player so a signed-in person can listen. The chat list shows `Voice message`. If the download fails, the message still stays in the chat and the thread says the voice note couldn't be loaded. On start, the inbox also tries to download a stored voice note whose file is missing, using the media id kept in `events.jsonl`. WhatsApp media ids expire, and a voice note whose media id was never saved cannot be recovered.
-- In a Human chat, Attach photo accepts a JPEG, PNG, or WebP image up to 5 MB. The composer shows a preview and Remove. Send uploads the file to WhatsApp, sends it with the optional caption, stores a copy under `DATA_DIR/media`, and shows it in the thread with the signed-in person's name. Text replies and sample chats stay as they are.
+- A customer PDF document is downloaded with `WHATSAPP_ACCESS_TOKEN` and stored under `DATA_DIR/media`. The thread shows the filename with Open and Download. The chat list shows `PDF` and the filename when WhatsApp provided one. If the download fails, the message still stays in the chat and the thread says the PDF couldn't be loaded. On start, the inbox also tries to download a stored PDF whose file is missing, using the media id kept in `events.jsonl`. Other document types stay as a text label and are not downloaded. `GET /api/media/<file>` requires a signed-in session.
+- In a Human chat, Attach photo accepts a JPEG, PNG, or WebP image up to 5 MB. Attach PDF accepts a PDF up to 100 MB. The composer shows a preview and Remove. Send uploads the file to WhatsApp, sends it with the optional caption, stores a copy under `DATA_DIR/media`, and shows it in the thread with the signed-in person's name. A PDF is sent as a WhatsApp document message with its filename. Text replies and sample chats stay as they are.
 - After the inbox is open, a new customer message plays a short chime in the browser. Messages already on screen at load, staff replies, and system messages stay quiet. The Sound on / Sound off control above the chat list mutes the chime on that computer. The browser may block sound until the first click or key press in the inbox. The chime is generated on the page and is not downloaded.
 - A signed-in person can assign a real WhatsApp chat to Ironman, Aquaman, Wolverine, or Hulk. The chat list shows that name. Clearing the choice stores Unassigned.
 - Starter labels are Product question, Order help, Payment, and Complaint. A signed-in person can add or remove those, and can add a short custom label. The chat list can be filtered by label.

@@ -11,6 +11,7 @@
   let replyInFlight = false;
   let chatInFlight = false;
   let pendingPhoto = null;
+  let pendingPdf = null;
   let focusAfter = null;
   let me = null;
   let staffList = [];
@@ -58,6 +59,25 @@
   function safeAudioUrl(url) {
     return typeof url === "string" && /^\/api\/media\/[a-f0-9]{32}\.(?:ogg|mp3|m4a|aac|amr)$/.test(url) ? url : "";
   }
+  function safePdfUrl(url) {
+    return typeof url === "string" && /^\/api\/media\/[a-f0-9]{32}\.pdf$/.test(url) ? url : "";
+  }
+  function pdfFilename(m) {
+    if (m && m.document && typeof m.document.filename === "string" && m.document.filename) return m.document.filename;
+    const text = typeof m.text === "string" ? m.text : "";
+    if (text.indexOf("Document: ") === 0) return text.slice(10);
+    if (text.indexOf("PDF: ") === 0 && /\.pdf$/i.test(text.slice(5))) return text.slice(5);
+    return "";
+  }
+  function pdfCaption(m) {
+    if (m && m.document && typeof m.document.caption === "string") return m.document.caption;
+    const text = typeof m.text === "string" ? m.text : "";
+    if (text.indexOf("PDF: ") === 0 && !/\.pdf$/i.test(text.slice(5))) return text.slice(5);
+    return "";
+  }
+  function isPdfMessage(m) {
+    return Boolean(m && m.type === "document" && (m.document || /\.pdf$/i.test(pdfFilename(m)) || (typeof m.text === "string" && (m.text === "PDF" || m.text.indexOf("PDF: ") === 0 || /\.pdf$/i.test(m.text)))));
+  }
   function previewOf(m) {
     if (!m) return "";
     if (m.from === "system") return m.text || "";
@@ -68,6 +88,11 @@
       return prefix + (caption ? "📷 " + caption : "📷 Photo");
     }
     if (m.type === "audio") return prefix + "Voice message";
+    if (isPdfMessage(m)) {
+      const filename = pdfFilename(m);
+      return prefix + (filename ? "PDF · " + filename : "PDF");
+    }
+    if (m.type === "document") return prefix + (m.text || "Document");
     return prefix + (m.link ? "Payment link sent" : (m.text || ""));
   }
   function parseSelected() {
@@ -168,12 +193,20 @@
       body = url
         ? '<audio class="voice" controls preload="metadata" src="' + esc(url) + '"></audio>'
         : '<div class="voice-missing">This voice note couldn\'t be loaded.</div>';
+    } else if (isPdfMessage(m)) {
+      const filename = pdfFilename(m) || "document.pdf";
+      const caption = pdfCaption(m);
+      const url = m.document ? safePdfUrl(m.document.url) : "";
+      const file = url
+        ? '<div class="pdf-file"><span class="pdf-name">' + esc(filename) + '</span><span class="pdf-actions"><a class="pdf-open" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open</a><a class="pdf-download" href="' + esc(url) + '?download=1" download="' + esc(filename) + '">Download</a></span></div>'
+        : '<div class="pdf-missing">This PDF couldn\'t be loaded.</div><div class="pdf-name">' + esc(filename) + "</div>";
+      body = file + (caption ? '<div class="pdf-caption">' + esc(caption) + "</div>" : "");
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else {
       body = esc(m.text);
     }
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
+    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + (isPdfMessage(m) ? " pdf-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {
@@ -182,10 +215,12 @@
     const replyErr = opts.replyError ? '<div class="err" id="replyErr"></div>' : "";
     const attach = opts.attach
       ? '<div class="attach-row"><input id="photoInput" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden aria-label="Choose a photo"><button type="button" class="ghost small" id="attachPhoto"' + off + ">Attach photo</button><span class=\"hint\">JPEG, PNG, or WebP up to 5 MB</span></div>" +
-        '<div id="photoPreview" class="photo-preview" hidden><img id="photoPreviewImg" alt="Selected photo"><div class="photo-preview-meta"><span id="photoPreviewName"></span><button type="button" class="ghost small" id="removePhoto">Remove</button></div></div>'
+        '<div class="attach-row"><input id="pdfInput" type="file" accept="application/pdf,.pdf" hidden aria-label="Choose a PDF"><button type="button" class="ghost small" id="attachPdf"' + off + ">Attach PDF</button><span class=\"hint\">PDF up to 100 MB</span></div>" +
+        '<div id="photoPreview" class="photo-preview" hidden><img id="photoPreviewImg" alt="Selected photo"><div class="photo-preview-meta"><span id="photoPreviewName"></span><button type="button" class="ghost small" id="removePhoto">Remove</button></div></div>' +
+        '<div id="pdfPreview" class="pdf-preview" hidden><div class="pdf-preview-meta"><span id="pdfPreviewName"></span><button type="button" class="ghost small" id="removePdf">Remove</button></div></div>'
       : "";
     const placeholder = opts.attach
-      ? "Type a reply, or a caption for a photo (Enter to send, Shift+Enter for a new line)"
+      ? "Type a reply, or a caption for a photo or PDF (Enter to send, Shift+Enter for a new line)"
       : "Type a reply (Enter to send, Shift+Enter for a new line)";
     return '<div class="composer">' +
       '<div class="pay-box' + highlight + '"><label for="payUrl">Send manual payment link</label>' +
@@ -241,6 +276,7 @@
     }
     el.innerHTML = html;
     paintPhotoPreview();
+    paintPdfPreview();
     const ms = $("msgs");
     ms.scrollTop = ms.scrollHeight;
   }
@@ -302,7 +338,10 @@
 
   function selectChat(id) {
     const next = /^\d+$/.test(String(id)) ? Number(id) : id;
-    if (String(next) !== String(selected)) clearPendingPhoto();
+    if (String(next) !== String(selected)) {
+      clearPendingPhoto();
+      clearPendingPdf();
+    }
     selected = next;
     const c = byId(selected);
     if (c && c.source !== "whatsapp" && typeof c.unread === "number") c.unread = 0;
@@ -443,6 +482,7 @@
       return;
     }
     if (pendingPhoto && pendingPhoto.url) URL.revokeObjectURL(pendingPhoto.url);
+    clearPendingPdf();
     pendingPhoto = {
       file,
       url: URL.createObjectURL(file),
@@ -510,10 +550,104 @@
       replyInFlight = false;
     }
   }
+  function pdfKind(file) {
+    const type = String(file && file.type || "").toLowerCase();
+    if (type === "application/pdf" || type === "application/x-pdf") return "application/pdf";
+    const name = String(file && file.name || "").toLowerCase();
+    if (name.endsWith(".pdf")) return "application/pdf";
+    return "";
+  }
+  function clearPendingPdf() {
+    pendingPdf = null;
+    const box = $("pdfPreview");
+    if (box) box.hidden = true;
+    const btn = $("sendReply");
+    if (btn && btn.textContent === "Send PDF") btn.textContent = "Send";
+  }
+  function paintPdfPreview() {
+    const box = $("pdfPreview");
+    if (!box || !pendingPdf) return;
+    box.hidden = false;
+    const name = $("pdfPreviewName");
+    if (name) name.textContent = pendingPdf.name || "document.pdf";
+    const btn = $("sendReply");
+    if (btn) btn.textContent = "Send PDF";
+    const ta = $("reply");
+    if (ta && typeof pendingPdf.caption === "string" && ta.value !== pendingPdf.caption) ta.value = pendingPdf.caption;
+  }
+  function onPdfChosen(file) {
+    if (!file) return;
+    const mime = pdfKind(file);
+    if (!mime) {
+      showSendError("replyErr", "Choose a PDF file.");
+      return;
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      showSendError("replyErr", "That PDF is larger than 100 MB.");
+      return;
+    }
+    clearPendingPhoto();
+    pendingPdf = {
+      file,
+      mimeType: mime,
+      name: file.name || "document.pdf",
+      caption: $("reply") ? $("reply").value : ""
+    };
+    showSendError("replyErr", "");
+    paintPdfPreview();
+  }
+  async function deliverWhatsAppPdf(c, pdf, caption) {
+    if (!c || c.source !== "whatsapp" || modeOf(c) !== "human" || typeof c.id !== "string" || replyInFlight || !pdf) return;
+    if (!sendingConfigured) {
+      showSendError("replyErr", "Sending is not configured.");
+      return;
+    }
+    replyInFlight = true;
+    showSendError("replyErr", "");
+    const button = $("sendReply");
+    if (button) button.disabled = true;
+    try {
+      const data = await readFileBase64(pdf.file);
+      const r = await fetch("/api/reply-document", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: c.id, caption: caption, mimeType: pdf.mimeType, filename: pdf.name, data: data })
+      });
+      let body = null;
+      try { body = await r.json(); } catch (err) { body = null; }
+      if (r.status === 503 || (body && body.error === "sending_not_configured")) {
+        sendingConfigured = false;
+        render();
+        return;
+      }
+      if (!r.ok) {
+        showSendError("replyErr", body && body.error === "invalid_document"
+          ? "Choose a PDF file up to 100 MB."
+          : body && body.error === "document_too_large"
+            ? "That PDF is larger than 100 MB."
+            : body && body.error === "store_failed"
+              ? "The PDF was sent, but it could not be saved in the inbox."
+              : "The PDF was not sent.");
+        if (button) button.disabled = false;
+        return;
+      }
+      clearPendingPdf();
+      focusAfter = "reply";
+      await refreshReceived(true);
+    } catch (err) {
+      showSendError("replyErr", "The PDF was not sent.");
+      if (button) button.disabled = false;
+    } finally {
+      replyInFlight = false;
+    }
+  }
   function sendWhatsAppReply(c) {
     const ta = $("reply");
     if (!ta) return;
-    if (pendingPhoto) deliverWhatsAppImage(c, pendingPhoto, ta.value.trim());
+    if (pendingPdf) deliverWhatsAppPdf(c, pendingPdf, ta.value.trim());
+    else if (pendingPhoto) deliverWhatsAppImage(c, pendingPhoto, ta.value.trim());
     else deliverWhatsApp(c, ta.value.trim(), false);
   }
   function sendWhatsAppPay(c) {
@@ -565,6 +699,10 @@
         const input = $("photoInput");
         if (input && !input.disabled) input.click();
       } else if (t.id === "removePhoto") clearPendingPhoto();
+      else if (t.id === "attachPdf") {
+        const input = $("pdfInput");
+        if (input && !input.disabled) input.click();
+      } else if (t.id === "removePdf") clearPendingPdf();
       else if (t.dataset.removeLabel) updateChat(c, { removeLabel: t.dataset.removeLabel });
       else if (t.id === "addCustomLabel") {
         const input = $("newLabel");
@@ -587,10 +725,15 @@
       const file = e.target.files && e.target.files[0];
       e.target.value = "";
       onPhotoChosen(file);
+    } else if (e.target.id === "pdfInput") {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      onPdfChosen(file);
     }
   });
   $("thread").addEventListener("input", (e) => {
     if (e.target.id === "reply" && pendingPhoto) pendingPhoto.caption = e.target.value;
+    if (e.target.id === "reply" && pendingPdf) pendingPdf.caption = e.target.value;
   });
   $("thread").addEventListener("keydown", (e) => {
     const c = byId(selected);
