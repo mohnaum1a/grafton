@@ -15,13 +15,14 @@
 // and the inbox says sending is not configured. Replies are stored separately
 // from webhook events and record which signed-in person sent them.
 // Incoming image messages are downloaded with that token and stored under
-// DATA_DIR/media. GET /api/media/<file> serves a stored photo only to a
-// signed-in inbox session.
-// Chats, replies, photos, assignments, labels, bot/human mode, unread state,
+// DATA_DIR/media. Incoming audio and voice notes are downloaded the same way
+// and stored under DATA_DIR/media. GET /api/media/<file> serves a stored photo
+// or voice note only to a signed-in inbox session.
+// Chats, replies, photos, voice notes, assignments, labels, bot/human mode, unread state,
 // and that staff attribution are written under DATA_DIR (default: webhook-data
 // next to this file). Mount a persistent disk at that path on Render or the
 // files are lost on deploy. POST /api/chat updates assignment, labels, mode,
-// and read state. A new customer message, including a photo, marks that chat
+// and read state. A new customer message, including a photo or a voice note, marks that chat
 // unread for the whole team.
 // POST /api/chat with { read: true } marks it read. GET /api/messages does not.
 // Changing mode or read state does not send a WhatsApp message.
@@ -55,6 +56,7 @@ const MAX_MESSAGES = 300;
 const MAX_REPLY_BODY = 64 * 1024;
 const MAX_OUTBOUND = 4096;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 const MAX_IMAGE_JSON = 8 * 1024 * 1024;
 const MAX_CAPTION = 1024;
 const WHATSAPP_PHONE_NUMBER_ID = "1441636122374099";
@@ -464,18 +466,21 @@ function createServer(options = {}) {
     }
     const name = mediaFileName(page);
     const file = name ? resolveMediaPath(mediaDir, name) : "";
+    const ext = name ? name.slice(name.lastIndexOf(".") + 1) : "";
+    const audio = isAudioExt(ext);
+    const maxBytes = audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
     let data = null;
     if (file) {
       try {
         const stat = fs.statSync(file);
-        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_IMAGE_BYTES) data = fs.readFileSync(file);
+        if (stat.isFile() && stat.size > 0 && stat.size <= maxBytes) data = fs.readFileSync(file);
       } catch (err) {
         data = null;
       }
     }
-    const mime = data ? sniffImage(data) : "";
-    const ext = name ? name.slice(name.lastIndexOf(".") + 1) : "";
-    if (!data || !mime || mime !== mimeForExt(ext)) {
+    const mime = data ? (audio ? sniffAudio(data) : sniffImage(data)) : "";
+    const expected = audio ? mimeForAudioExt(ext) : mimeForExt(ext);
+    if (!data || !mime || mime !== expected) {
       const missing = "Not found";
       res.writeHead(404, {
         "Content-Type": "text/plain; charset=utf-8",
@@ -486,15 +491,31 @@ function createServer(options = {}) {
       else res.end(missing);
       return;
     }
-    res.writeHead(200, {
+    const headers = {
       "Content-Type": mime,
-      "Content-Length": data.length,
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
-      "Content-Disposition": "inline; filename=\"photo." + ext + "\""
-    });
+      "Content-Disposition": "inline; filename=\"" + (audio ? "voice." : "photo.") + ext + "\""
+    };
+    if (audio) headers["Accept-Ranges"] = "bytes";
+    const range = audio ? parseByteRange(req.headers.range, data.length) : null;
+    if (range && range.unsatisfiable) {
+      res.writeHead(416, Object.assign({}, headers, {
+        "Content-Range": "bytes */" + data.length,
+        "Content-Length": 0
+      }));
+      res.end();
+      return;
+    }
+    const body = range ? data.subarray(range.start, range.end + 1) : data;
+    if (range) {
+      headers["Content-Range"] = "bytes " + range.start + "-" + range.end + "/" + data.length;
+      res.writeHead(206, Object.assign({}, headers, { "Content-Length": body.length }));
+    } else {
+      res.writeHead(200, Object.assign({}, headers, { "Content-Length": data.length }));
+    }
     if (req.method === "HEAD") res.end();
-    else res.end(data);
+    else res.end(body);
   }
 
   function handleChatUpdate(req, res) {
@@ -1161,6 +1182,11 @@ function createServer(options = {}) {
     } catch (err) {
       console.error("image save failed");
     }
+    try {
+      await persistInboundAudio(items);
+    } catch (err) {
+      console.error("audio save failed");
+    }
     const groups = new Map();
     for (const item of items) {
       if (!groups.has(item.phone)) groups.set(item.phone, []);
@@ -1208,6 +1234,7 @@ function createServer(options = {}) {
         if (!phone || phone.endsWith("66635344")) continue;
         const type = safeType(obj.type);
         const image = type === "image" ? asObject(obj.image) : null;
+        const audio = type === "audio" ? asObject(obj.audio) : null;
         const text = clip(messageText(obj), 2000);
         const t = messageTime(obj, receivedAt);
         items.push({
@@ -1217,7 +1244,8 @@ function createServer(options = {}) {
           text,
           t,
           imageId: image ? clip(image.id, 200) : "",
-          mimeType: image ? clip(image.mime_type, 80) : ""
+          audioId: audio ? clip(audio.id, 200) : "",
+          mimeType: image ? clip(image.mime_type, 80) : (audio ? clip(audio.mime_type, 80) : "")
         });
       }
     }
@@ -1557,16 +1585,51 @@ function createServer(options = {}) {
     if (existing) return existing;
     const token = configuredAccessToken();
     if (!token) return null;
-    const fetched = await fetchWhatsAppMedia(item.imageId, token, item.mimeType);
+    const fetched = await fetchWhatsAppMedia(item.imageId, token, item.mimeType, "image");
     if (!fetched) return null;
     return writeMediaFile(mediaDir, key, fetched.bytes, fetched.mimeType);
   }
 
-  async function fetchWhatsAppMedia(mediaId, token, mimeHint) {
+  async function persistInboundAudio(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || item.type !== "audio" || !item.audioId) continue;
+      try {
+        await ensureInboundAudio(item);
+      } catch (err) {
+        console.error("audio save failed");
+      }
+    }
+  }
+
+  async function persistStoredAudio() {
+    const items = [];
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      items.push(...inboundMessages(parsed.body, parsed.receivedAt));
+    }
+    await persistInboundAudio(items);
+  }
+
+  async function ensureInboundAudio(item) {
+    if (!item || !safeMediaId(item.audioId)) return null;
+    const key = mediaKeyFor(item.audioId);
+    const existing = findStoredAudio(mediaDir, key);
+    if (existing) return existing;
+    const token = configuredAccessToken();
+    if (!token) return null;
+    const fetched = await fetchWhatsAppMedia(item.audioId, token, item.mimeType, "audio");
+    if (!fetched) return null;
+    return writeAudioFile(mediaDir, key, fetched.bytes, fetched.mimeType);
+  }
+
+  async function fetchWhatsAppMedia(mediaId, token, mimeHint, kind) {
+    const audio = kind === "audio";
     if (!safeMediaId(mediaId) || !token) return null;
     if (typeof options.mediaRequest === "function") {
-      const media = await options.mediaRequest({ mediaId, token });
-      return normalizeFetchedMedia(media, mimeHint);
+      const media = await options.mediaRequest({ mediaId, token, kind: audio ? "audio" : "image" });
+      return audio ? normalizeFetchedAudio(media, mimeHint) : normalizeFetchedMedia(media, mimeHint);
     }
     if (options.allowGraphNetwork === false) return null;
     const localGraph = loopbackBase(options.graphBaseUrl);
@@ -1574,12 +1637,15 @@ function createServer(options = {}) {
     const meta = await getJson(metaUrl, token);
     const remote = meta && meta.body && typeof meta.body.url === "string" ? meta.body.url : "";
     if (!remote || !downloadableMediaUrl(remote, Boolean(localGraph))) return null;
+    const maxBytes = audio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
     const declared = Number(meta.body && meta.body.file_size);
-    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) return null;
-    const file = await getBytes(remote, token, MAX_IMAGE_BYTES, Boolean(localGraph));
-    if (!file || !file.length || file.length > MAX_IMAGE_BYTES) return null;
-    const mimeType = sniffImage(file);
-    const claimed = normalizeImageMime(mimeHint || (meta.body && meta.body.mime_type));
+    if (Number.isFinite(declared) && declared > maxBytes) return null;
+    const file = await getBytes(remote, token, maxBytes, Boolean(localGraph), audio ? 20000 : 10000);
+    if (!file || !file.length || file.length > maxBytes) return null;
+    const mimeType = audio ? sniffAudio(file) : sniffImage(file);
+    const claimed = audio
+      ? normalizeAudioMime(mimeHint || (meta.body && meta.body.mime_type))
+      : normalizeImageMime(mimeHint || (meta.body && meta.body.mime_type));
     if (!mimeType || (claimed && claimed !== mimeType)) return null;
     return { bytes: file, mimeType };
   }
@@ -1776,6 +1842,11 @@ function createServer(options = {}) {
 
   migrateExistingChats();
   releaseImplicitHuman();
+  if (options.recoverStoredMedia !== false) {
+    persistStoredAudio().catch(() => {
+      console.error("audio save failed");
+    });
+  }
   const nudgeTimer = setInterval(() => {
     considerNudges().catch(() => {});
   }, 60 * 1000);
@@ -2211,6 +2282,11 @@ function messageItem(msg, receivedAt, seen) {
     item.caption = clip(image && image.caption, 2000);
     if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
   }
+  if (type === "audio") {
+    const audio = asObject(obj.audio);
+    const mediaId = clip(audio && audio.id, 200);
+    if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
+  }
   return item;
 }
 
@@ -2399,7 +2475,7 @@ function getJson(urlString, token) {
   });
 }
 
-function getBytes(urlString, token, maxBytes, allowLoopback) {
+function getBytes(urlString, token, maxBytes, allowLoopback, timeout) {
   if (!downloadableMediaUrl(urlString, allowLoopback === true)) return Promise.resolve(null);
   let host = "";
   try {
@@ -2409,7 +2485,7 @@ function getBytes(urlString, token, maxBytes, allowLoopback) {
   }
   return requestBuffer("GET", urlString, {
     headers: { Authorization: "Bearer " + token },
-    timeout: 10000,
+    timeout: timeout || 10000,
     maxBytes,
     allowHosts: [host]
   }).then((result) => {
@@ -2527,6 +2603,15 @@ function publicMessage(item, mediaDir) {
     }
     out.image = image;
   }
+  if (item.type === "audio") {
+    const audio = {};
+    const stored = mediaDir && item.mediaKey ? findStoredAudio(mediaDir, item.mediaKey) : null;
+    if (stored) {
+      audio.url = "/api/media/" + stored.name;
+      audio.mimeType = stored.mimeType;
+    }
+    out.audio = audio;
+  }
   return out;
 }
 
@@ -2542,7 +2627,7 @@ function isMediaApiPath(page) {
 }
 
 function mediaFileName(page) {
-  const match = /^\/api\/media\/([a-f0-9]{32}\.(?:jpg|png|webp))$/.exec(page || "");
+  const match = /^\/api\/media\/([a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr))$/.exec(page || "");
   return match ? match[1] : "";
 }
 
@@ -2610,7 +2695,7 @@ function normalizeFetchedMedia(media, mimeHint) {
 }
 
 function resolveMediaPath(mediaDir, name) {
-  if (typeof name !== "string" || !/^[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(name)) return "";
+  if (typeof name !== "string" || !/^[a-f0-9]{32}\.(?:jpg|png|webp|ogg|mp3|m4a|aac|amr)$/.test(name)) return "";
   const root = path.resolve(mediaDir);
   const file = path.resolve(root, name);
   const rel = path.relative(root, file);
@@ -2672,6 +2757,149 @@ function writeMediaFile(mediaDir, key, bytes, mimeType) {
     return null;
   }
   return { key, name, file, mimeType, size: bytes.length };
+}
+
+function isAudioExt(ext) {
+  return ext === "ogg" || ext === "mp3" || ext === "m4a" || ext === "aac" || ext === "amr";
+}
+
+function normalizeAudioMime(value) {
+  const mime = typeof value === "string" ? value.toLowerCase().split(";")[0].trim() : "";
+  if (mime === "audio/ogg" || mime === "audio/opus" || mime === "application/ogg") return "audio/ogg";
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return "audio/mpeg";
+  if (mime === "audio/mp4" || mime === "audio/m4a" || mime === "audio/x-m4a") return "audio/mp4";
+  if (mime === "audio/aac") return "audio/aac";
+  if (mime === "audio/amr") return "audio/amr";
+  return "";
+}
+
+function extForAudioMime(mime) {
+  if (mime === "audio/ogg") return "ogg";
+  if (mime === "audio/mpeg") return "mp3";
+  if (mime === "audio/mp4") return "m4a";
+  if (mime === "audio/aac") return "aac";
+  if (mime === "audio/amr") return "amr";
+  return "";
+}
+
+function mimeForAudioExt(ext) {
+  if (ext === "ogg") return "audio/ogg";
+  if (ext === "mp3") return "audio/mpeg";
+  if (ext === "m4a") return "audio/mp4";
+  if (ext === "aac") return "audio/aac";
+  if (ext === "amr") return "audio/amr";
+  return "";
+}
+
+function sniffAudio(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return "";
+  if (bytes.toString("ascii", 0, 4) === "OggS") return "audio/ogg";
+  if (bytes.toString("ascii", 0, 3) === "ID3") return "audio/mpeg";
+  if (bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) return "audio/aac";
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return "audio/mpeg";
+  if (bytes.toString("ascii", 4, 8) === "ftyp") return "audio/mp4";
+  if (bytes.toString("ascii", 0, 5) === "#!AMR") return "audio/amr";
+  return "";
+}
+
+function decodeBase64Bytes(value, maxBytes) {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/\s/g, "");
+  if (!clean || clean.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const bytes = Buffer.from(clean, "base64");
+  if (!bytes.length || bytes.length > maxBytes) return null;
+  return bytes;
+}
+
+function normalizeFetchedAudio(media, mimeHint) {
+  if (!media || typeof media !== "object") return null;
+  let bytes = null;
+  if (Buffer.isBuffer(media.bytes)) bytes = media.bytes;
+  else if (typeof media.base64 === "string" && media.base64) bytes = decodeBase64Bytes(media.base64, MAX_AUDIO_BYTES);
+  if (!bytes || bytes.length > MAX_AUDIO_BYTES) return null;
+  const mimeType = sniffAudio(bytes);
+  const claimed = normalizeAudioMime(media.mimeType || mimeHint);
+  if (!mimeType || (claimed && claimed !== mimeType)) return null;
+  return { bytes, mimeType };
+}
+
+function findStoredAudio(mediaDir, key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  for (const ext of ["ogg", "mp3", "m4a", "aac", "amr"]) {
+    const name = key + "." + ext;
+    const file = resolveMediaPath(mediaDir, name);
+    if (!file) continue;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size < 12 || stat.size > MAX_AUDIO_BYTES) continue;
+      const sample = Buffer.alloc(12);
+      const fd = fs.openSync(file, "r");
+      try {
+        fs.readSync(fd, sample, 0, 12, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const mimeType = mimeForAudioExt(ext);
+      if (sniffAudio(sample) !== mimeType) continue;
+      return { key, name, file, mimeType, size: stat.size };
+    } catch (err) {
+      // Try the next extension. A missing file is not an error for the inbox.
+    }
+  }
+  return null;
+}
+
+function writeAudioFile(mediaDir, key, bytes, mimeType) {
+  const ext = extForAudioMime(mimeType);
+  if (!ext || typeof key !== "string" || !/^[a-f0-9]{32}$/.test(key)) return null;
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_AUDIO_BYTES) return null;
+  if (sniffAudio(bytes) !== mimeType) return null;
+  const existing = findStoredAudio(mediaDir, key);
+  if (existing && existing.mimeType === mimeType) return existing;
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const name = key + "." + ext;
+  const file = resolveMediaPath(mediaDir, name);
+  if (!file) return null;
+  const tmp = path.join(path.resolve(mediaDir), "." + key + "-" + crypto.randomBytes(4).toString("hex") + ".tmp");
+  const rel = path.relative(path.resolve(mediaDir), tmp);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  try {
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, file);
+    for (const other of ["ogg", "mp3", "m4a", "aac", "amr"]) {
+      if (other === ext) continue;
+      const stale = resolveMediaPath(mediaDir, key + "." + other);
+      if (!stale) continue;
+      try { fs.unlinkSync(stale); } catch (ignore) {}
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (ignore) {}
+    return null;
+  }
+  return { key, name, file, mimeType, size: bytes.length };
+}
+
+function parseByteRange(header, size) {
+  if (typeof header !== "string" || !header.trim()) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return null;
+  let start = match[1] === "" ? null : Number(match[1]);
+  let end = match[2] === "" ? null : Number(match[2]);
+  if (start == null && end == null) return null;
+  if (start == null) {
+    const suffix = end;
+    if (!Number.isInteger(suffix) || suffix <= 0) return { unsatisfiable: true };
+    start = Math.max(size - suffix, 0);
+    end = size - 1;
+  } else {
+    if (!Number.isInteger(start) || start < 0) return { unsatisfiable: true };
+    if (end == null) end = size - 1;
+    if (!Number.isInteger(end) || end < start) return { unsatisfiable: true };
+    if (start >= size) return { unsatisfiable: true };
+    if (end >= size) end = size - 1;
+  }
+  return { start, end };
 }
 
 function acceptedMediaId(result) {
