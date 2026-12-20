@@ -55,6 +55,9 @@
   function safePhotoUrl(url) {
     return typeof url === "string" && /^\/api\/media\/[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(url) ? url : "";
   }
+  function safeAudioUrl(url) {
+    return typeof url === "string" && /^\/api\/media\/[a-f0-9]{32}\.(?:ogg|mp3|m4a|aac|amr)$/.test(url) ? url : "";
+  }
   function previewOf(m) {
     if (!m) return "";
     if (m.from === "system") return m.text || "";
@@ -64,6 +67,7 @@
       const caption = imageCaption(m);
       return prefix + (caption ? "📷 " + caption : "📷 Photo");
     }
+    if (m.type === "audio") return prefix + "Voice message";
     return prefix + (m.link ? "Payment link sent" : (m.text || ""));
   }
   function parseSelected() {
@@ -159,12 +163,17 @@
         ? '<a class="photo-link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" title="View full size"><img class="photo" src="' + esc(url) + '" alt="' + esc(caption || "Photo") + '"></a>'
         : '<div class="photo-missing">📷 Photo</div>';
       body = photo + (caption ? '<div class="photo-caption">' + esc(caption) + "</div>" : "");
+    } else if (m.type === "audio") {
+      const url = m.audio ? safeAudioUrl(m.audio.url) : "";
+      body = url
+        ? '<audio class="voice" controls preload="metadata" src="' + esc(url) + '"></audio>'
+        : '<div class="voice-missing">This voice note couldn\'t be loaded.</div>';
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else {
       body = esc(m.text);
     }
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
+    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {
@@ -641,9 +650,11 @@
   window.addEventListener("hashchange", () => { selected = parseSelected(); render(); });
 
   function threadBusy() {
+    const playing = document.querySelector("#thread audio.voice");
+    if (playing && !playing.paused && !playing.ended) return true;
     const el = document.activeElement;
     if (!el || !el.closest || !el.closest("#thread")) return false;
-    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.tagName === "AUDIO";
   }
 
   async function refreshReceived(force) {

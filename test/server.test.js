@@ -2667,7 +2667,8 @@ test("the inbox page can mute its own chime and does not open the first chat", a
     assert.match(js, /hashchange/);
     assert.doesNotMatch(js, /hashchange[\s\S]{0,160}selectChat/);
     assert.doesNotMatch(js, /selectChat\(\s*(?:items|chats|received|visible\(\))\[0\]/);
-    assert.doesNotMatch(js, /\.mp3|\.wav|\.ogg|new Audio\(/);
+    assert.doesNotMatch(js, /new Audio\(/);
+    assert.match(js, /audio class="voice"/);
     assert.doesNotMatch(notifyJs, /https?:\/\/\S+\.(?:mp3|wav|ogg)/);
     assert.match(css, /\.chat-item\.unread-chat \.chat-name/);
     assert.match(css, /\.unread\{/);
@@ -3231,5 +3232,393 @@ test("photos stay in the chat for shadow mode and bot mode and still mark the ch
     assert.ok(pausedChat.messages.some((item) => item.image && item.image.caption === "Another bouquet"));
     const page = (await req(port, "GET", "/", null, staff)).body.toString("utf8");
     assert.match(page, /Sample chats are placeholders/);
+  });
+});
+
+const TINY_OGG = Buffer.concat([Buffer.from("OggS"), Buffer.alloc(28, 7)]);
+const TINY_MP3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(28, 3)]);
+
+function audioWebhook(phone, id, audio, atMs) {
+  return recentPayload(phone, id, { type: "audio", audio }, atMs);
+}
+
+async function waitFor(fn, timeoutMs) {
+  const start = Date.now();
+  let last;
+  while (Date.now() - start < (timeoutMs || 2000)) {
+    last = await fn();
+    if (last) return last;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return last;
+}
+
+test("incoming WhatsApp voice notes are stored, shown, and served only to a signed-in session", async () => {
+  const fetched = [];
+  const now = Date.parse("2026-12-20T00:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.BOT"),
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      if (mediaId === "mp3-note") return { mimeType: "audio/mpeg", bytes: TINY_MP3 };
+      if (mediaId === "bad-note") return { mimeType: "audio/ogg", bytes: Buffer.from("not an audio file") };
+      if (mediaId === "boom-note") throw new Error("meta down");
+      return { mimeType: "audio/ogg; codecs=opus", bytes: TINY_OGG };
+    }
+  }, async (port, dir) => {
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const hidden = await req(port, "POST", "/webhook", audioWebhook("97455551212", "wamid.VOICE", {
+      id: "MEDIA_ID_VOICE",
+      mime_type: "audio/ogg; codecs=opus",
+      voice: true
+    }, now));
+    assert.equal(hidden.status, 200);
+    assert.equal(hidden.body.toString("utf8"), "EVENT_RECEIVED");
+
+    const closed = await req(port, "GET", "/api/messages");
+    assert.equal(closed.status, 401);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(chat.unread, 1);
+    const voice = chat.messages.find((item) => item.type === "audio");
+    assert.equal(voice.from, "customer");
+    assert.equal(voice.text, "Voice message");
+    assert.match(voice.audio.url, /^\/api\/media\/[a-f0-9]{32}\.ogg$/);
+    assert.equal(voice.audio.mimeType, "audio/ogg");
+    const raw = JSON.stringify(listed);
+    assert.equal(raw.includes("MEDIA_ID_VOICE"), false);
+    assert.equal(raw.includes("unit-test-token"), false);
+    assert.equal(raw.includes("wamid."), false);
+
+    const fileUrl = voice.audio.url;
+    const denied = await req(port, "GET", fileUrl);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.body.includes(TINY_OGG), false);
+    const headDenied = await req(port, "HEAD", fileUrl);
+    assert.equal(headDenied.status, 401);
+    const served = await req(port, "GET", fileUrl, null, auth);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers["content-type"], "audio/ogg");
+    assert.equal(served.headers["x-content-type-options"], "nosniff");
+    assert.match(served.headers["cache-control"], /private/);
+    assert.equal(served.headers["accept-ranges"], "bytes");
+    assert.deepEqual(served.body, TINY_OGG);
+    const ranged = await req(port, "GET", fileUrl, null, Object.assign({ Range: "bytes=0-3" }, auth));
+    assert.equal(ranged.status, 206);
+    assert.deepEqual(ranged.body, TINY_OGG.subarray(0, 4));
+    const head = await req(port, "HEAD", fileUrl, null, auth);
+    assert.equal(head.status, 200);
+    assert.equal(head.body.length, 0);
+    assert.equal(Number(head.headers["content-length"]), TINY_OGG.length);
+
+    const again = await req(port, "POST", "/webhook", audioWebhook("97455551212", "wamid.VOICE", {
+      id: "MEDIA_ID_VOICE",
+      mime_type: "audio/ogg; codecs=opus",
+      voice: true
+    }, now));
+    assert.equal(again.status, 200);
+    assert.equal(fetched.filter((item) => item.mediaId === "MEDIA_ID_VOICE").length, 1);
+    assert.equal(fetched.every((item) => item.token === "unit-test-token" && item.kind === "audio"), true);
+
+    await req(port, "POST", "/webhook", audioWebhook("97455551212", "wamid.MP3", {
+      id: "mp3-note",
+      mime_type: "audio/mpeg"
+    }, now + 1000));
+    const more = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const mp3 = more.chats[0].messages.find((item) => item.audio && item.audio.mimeType === "audio/mpeg");
+    assert.match(mp3.audio.url, /\.mp3$/);
+    assert.equal(mp3.text, "Voice message");
+    assert.deepEqual((await req(port, "GET", mp3.audio.url, null, auth)).body, TINY_MP3);
+    assert.equal(more.chats[0].unread, 2);
+
+    const opened = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", read: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, auth));
+    assert.equal(opened.status, 200);
+    assert.equal(JSON.parse(opened.body.toString("utf8")).unread, 0);
+
+    const outside = path.join(dir, "outside.ogg");
+    await req(port, "POST", "/webhook", audioWebhook("97455551313", "wamid.TRAVERSAL", {
+      id: "../outside",
+      mime_type: "audio/ogg"
+    }, now));
+    await req(port, "POST", "/webhook", audioWebhook("97455551313", "wamid.BAD", {
+      id: "bad-note",
+      mime_type: "audio/ogg"
+    }, now));
+    await req(port, "POST", "/webhook", audioWebhook("97455551414", "wamid.BOOM", {
+      id: "boom-note",
+      mime_type: "audio/ogg",
+      voice: true
+    }, now));
+    assert.equal(fs.existsSync(outside), false);
+    const kept = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const broken = kept.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(broken.messages.some((item) => item.type === "audio" && item.text === "Voice message" && item.audio && !item.audio.url), true);
+    assert.equal(broken.unread, 2);
+    const boom = kept.chats.find((item) => item.id === "wa:97455551414");
+    assert.equal(boom.messages[0].type, "audio");
+    assert.equal(boom.messages[0].text, "Voice message");
+    assert.equal(boom.messages[0].audio.url, undefined);
+    assert.equal(boom.unread, 1);
+    assert.equal(JSON.stringify(kept).includes("../outside"), false);
+
+    for (const target of [
+      "/api/media",
+      "/api/media/",
+      "/api/media/..%2f..%2foutside.ogg",
+      "/api/media/%2e%2e%2foutside.ogg",
+      "/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ogg",
+      "/api/media/not-a-file",
+      fileUrl + ".txt"
+    ]) {
+      const probed = await req(port, "GET", target, null, auth);
+      assert.notEqual(probed.status, 200, target);
+      assert.equal(probed.body.includes(TINY_OGG), false, target);
+    }
+
+    const mediaRoot = path.join(dir, "media");
+    const names = fs.readdirSync(mediaRoot).filter((name) => !name.startsWith("."));
+    assert.ok(names.every((name) => /^[a-f0-9]{32}\.(ogg|mp3|m4a|aac|amr)$/.test(name)));
+    assert.equal(names.some((name) => name.includes("MEDIA") || name.includes("..")), false);
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /Voice message/);
+    assert.match(js, /This voice note couldn\\'t be loaded/);
+    assert.match(js, /audio class="voice"/);
+    assert.match(css, /audio\.voice/);
+    assert.doesNotMatch(js, /reply-audio|Attach voice|Send voice/);
+  });
+});
+
+test("a voice note download from the Cloud API metadata url is stored without following another host", async () => {
+  let mockPort = 0;
+  const seen = [];
+  const mock = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/v27.0/okvoice1") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/note.ogg",
+        mime_type: "audio/ogg; codecs=opus",
+        file_size: TINY_OGG.length,
+        id: "okvoice1"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/files/note.ogg") {
+      assert.equal(req.headers.authorization, "Bearer unit-test-token");
+      res.writeHead(200, { "Content-Type": "audio/ogg", "Content-Length": TINY_OGG.length });
+      res.end(TINY_OGG);
+      return;
+    }
+    if (req.url === "/v27.0/evilvoice") {
+      const body = JSON.stringify({ url: "https://evil.example/secret.ogg", mime_type: "audio/ogg", id: "evilvoice" });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === "/v27.0/hugevoice") {
+      const body = JSON.stringify({
+        url: "http://127.0.0.1:" + mockPort + "/files/huge.ogg",
+        mime_type: "audio/ogg",
+        file_size: 17 * 1024 * 1024,
+        id: "hugevoice"
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end("no");
+  });
+  mockPort = await listen(mock);
+  try {
+    const now = Date.parse("2026-12-20T00:00:00.000Z");
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      allowGraphNetwork: true,
+      graphBaseUrl: "http://127.0.0.1:" + mockPort + "/v27.0",
+      awaitBot: true,
+      catalog: [],
+      allowCatalogNetwork: false,
+      clock: () => now,
+      whatsappRequest: () => acceptedGraph("wamid.GRAPH")
+    }, async (port) => {
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      for (const [id, audioId] of [
+        ["wamid.OK", "okvoice1"],
+        ["wamid.EVIL", "evilvoice"],
+        ["wamid.HUGE", "hugevoice"]
+      ]) {
+        const posted = await req(port, "POST", "/webhook", audioWebhook("97455551212", id, {
+          id: audioId,
+          mime_type: "audio/ogg; codecs=opus",
+          voice: true
+        }, now));
+        assert.equal(posted.status, 200);
+      }
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const messages = listed.chats[0].messages.filter((item) => item.from === "customer" && item.type === "audio");
+      assert.equal(messages.length, 3);
+      const ok = messages.find((item) => item.audio && item.audio.url);
+      assert.match(ok.audio.url, /\.ogg$/);
+      assert.deepEqual((await req(port, "GET", ok.audio.url, null, auth)).body, TINY_OGG);
+      assert.equal(messages.filter((item) => item.audio && item.audio.url).length, 1);
+      assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+      assert.equal(JSON.stringify(listed).includes("okvoice1"), false);
+      assert.equal(seen.includes("/files/huge.ogg"), false);
+      assert.equal(seen.some((url) => url.includes("evil.example")), false);
+    });
+  } finally {
+    await close(mock);
+  }
+});
+
+test("a stored voice note can be recovered from the saved media id after restart", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-voice-recover-"));
+  const now = Date.parse("2026-12-19T22:27:00.000Z");
+  const payload = JSON.parse(audioWebhook("97455555428", "wamid.OLDVOICE", {
+    id: "saved-voice-id",
+    mime_type: "audio/ogg; codecs=opus",
+    voice: true
+  }, now));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: new Date(now).toISOString(),
+    body: payload
+  }) + "\n");
+  const fetched = [];
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    allowGraphNetwork: false,
+    allowCatalogNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    awaitBot: true,
+    catalog: [],
+    clock: () => now,
+    mediaRequest: ({ mediaId, token, kind }) => {
+      fetched.push({ mediaId, token, kind });
+      return { mimeType: "audio/ogg", bytes: TINY_OGG };
+    }
+  });
+  const port = await listen(server);
+  try {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const recovered = await waitFor(async () => {
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const chat = listed.chats.find((item) => item.id === "wa:97455555428");
+      const voice = chat && chat.messages.find((item) => item.type === "audio");
+      return voice && voice.audio && voice.audio.url ? { listed, voice } : null;
+    });
+    assert.ok(recovered);
+    assert.equal(recovered.voice.text, "Voice message");
+    assert.match(recovered.voice.audio.url, /\.ogg$/);
+    assert.deepEqual((await req(port, "GET", recovered.voice.audio.url, null, auth)).body, TINY_OGG);
+    assert.equal(fetched.some((item) => item.mediaId === "saved-voice-id" && item.kind === "audio"), true);
+    assert.equal(JSON.stringify(recovered.listed).includes("saved-voice-id"), false);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("voice notes stay in the chat for shadow mode and bot mode and still mark the chat unread", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    typingIndicator: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.MODE");
+    },
+    mediaRequest: ({ kind }) => kind === "audio"
+      ? { mimeType: "audio/ogg", bytes: TINY_OGG }
+      : { mimeType: "image/jpeg", bytes: TINY_JPEG },
+    openaiRequest: () => modelBody(JSON.stringify({
+      messages: ["Kindly type your message so we can assist you."]
+    }))
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const day = await req(port, "POST", "/webhook", audioWebhook("97455551212", "shadow-voice", {
+      id: "shadow-voice",
+      mime_type: "audio/ogg; codecs=opus",
+      voice: true
+    }, now));
+    assert.equal(day.status, 200);
+    assert.equal(seen.some((item) => item && (item.type === "audio" || item.type === "text" || item.typing_indicator)), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    assert.equal(disk.chats["97455551212"].suggestions[0].customerText, "Voice message");
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(shadowChat.suggestions, undefined);
+    assert.equal(shadowChat.mode, "human");
+    assert.equal(shadowChat.unread, 1);
+    const shadowVoice = shadowChat.messages.find((item) => item.type === "audio");
+    assert.equal(shadowVoice.text, "Voice message");
+    assert.match(shadowVoice.audio.url, /\.ogg$/);
+    assert.deepEqual((await req(port, "GET", shadowVoice.audio.url, null, staff)).body, TINY_OGG);
+
+    const off = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: false }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(off.status, 200);
+    const botVoice = await req(port, "POST", "/webhook", audioWebhook("97455551313", "bot-voice", {
+      id: "bot-voice",
+      mime_type: "audio/ogg; codecs=opus",
+      voice: true
+    }, now));
+    assert.equal(botVoice.status, 200);
+    const botView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const live = botView.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(live.mode, "bot");
+    assert.equal(live.unread, 1);
+    const customer = live.messages.find((item) => item.from === "customer" && item.type === "audio");
+    assert.ok(customer);
+    assert.match(customer.audio.url, /\.ogg$/);
+    assert.ok(live.messages.some((item) => item.from === "agent"));
+    assert.equal(seen.some((item) => item && item.type === "text"), true);
+
+    const photo = await req(port, "POST", "/webhook", imageWebhook("97455551313", "still-photo", {
+      id: "still-photo",
+      mime_type: "image/jpeg",
+      caption: "Roses"
+    }, now + 1000));
+    assert.equal(photo.status, 200);
+    const afterPhoto = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const photoChat = afterPhoto.chats.find((item) => item.id === "wa:97455551313");
+    const keptPhoto = photoChat.messages.find((item) => item.type === "image" && item.image && item.image.caption === "Roses");
+    assert.ok(keptPhoto);
+    assert.match(keptPhoto.image.url, /\.jpg$/);
+    assert.deepEqual((await req(port, "GET", keptPhoto.image.url, null, staff)).body, TINY_JPEG);
   });
 });

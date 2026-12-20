@@ -109,3 +109,25 @@ test("a customer photo chimes once, including when the preview url arrives later
   ]);
   assert.equal(notify.hasNewCustomerMessage(bare, staffPhoto), false);
 });
+
+test("a customer voice note chimes once, including when the player url arrives later", () => {
+  const open = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Hello", t: 10 }])
+  ]);
+  const voice = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "audio", text: "Voice message", t: 20 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, voice), true);
+  assert.equal(notify.hasNewCustomerMessage(voice, voice), false);
+
+  const withUrl = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "audio", text: "Voice message", t: 20, audio: { url: "/api/media/abc.ogg", mimeType: "audio/ogg" } }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(voice, withUrl), false);
+});

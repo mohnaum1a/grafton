@@ -65,6 +65,9 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg img.photo{display:block;width:100%;max-width:240px;max-height:240px;object-fit:cover;border-radius:8px;background:#f2efe9}
 .msg .photo-caption{margin-top:4px}
 .msg .photo-missing{color:#52606d}
+.msg.voice-msg{max-width:min(320px,86%)}
+.msg audio.voice{display:block;width:100%;max-width:260px;margin:4px 0}
+.msg .voice-missing{color:#52606d}
 .attach-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .hint{font-size:12px;color:#7b8794;font-weight:500}
 .photo-preview{display:flex;gap:10px;align-items:center;margin-bottom:8px;padding:8px;border:1px solid #e3ded5;border-radius:10px;background:#faf8f4;max-width:280px}
@@ -136,6 +139,7 @@ body.doc-page{display:block;height:auto;background:#f2efe9}
   .composer textarea{height:58px}
   .msg{max-width:88%}
   .msg.photo-msg{max-width:min(280px,92%)}
+  .msg.voice-msg{max-width:min(280px,92%)}
   .msg img.photo{max-height:220px}
   .sample-banner{font-size:12px}
 }
