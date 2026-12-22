@@ -696,15 +696,54 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
   });
   assert.match(JSON.stringify(toArabic), /Qatari\/Gulf Arabic/);
   assert.match(JSON.stringify(toArabic), /not stiff textbook Modern Standard Arabic/);
+  assert.match(JSON.stringify(toArabic), /exactly as they appear/);
+  assert.match(JSON.stringify(toArabic), /do not transliterate product names into Arabic script/);
+  assert.match(JSON.stringify(toArabic), /do not convert digits to Arabic-Indic numerals/);
+  assert.match(JSON.stringify(toArabic), /QAR 350/);
+  const botArabic = bot.buildTranslateRequest({
+    model: "",
+    direction: "en-ar",
+    bot: true,
+    text: "Melia is QAR 350."
+  });
+  assert.match(JSON.stringify(botArabic), /automated WhatsApp bot reply/);
+  assert.match(JSON.stringify(botArabic), /Keep product names, QAR prices/);
   assert.equal(bot.parseTranslation("{\"translation\":\"Happy birthday Mum\"}"), "Happy birthday Mum");
+  const source = "Melia is QAR 350. Order #GFTN-1234. Call +974 3348 9933. https://graftonflowersqatar.com/";
   assert.equal(bot.validTranslation(
-    "Pastel is QAR 460. https://graftonflowersqatar.com/",
-    "Pastel بـ QAR 460. https://graftonflowersqatar.com/",
-    "en-ar"
+    source,
+    "Melia بـ QAR 350. الطلب #GFTN-1234. اتصل على +974 3348 9933. https://graftonflowersqatar.com/",
+    "en-ar",
+    CATALOG.concat([{ name: "Melia", priceQar: 350 }])
   ), true);
   assert.equal(bot.validTranslation(
     "Pastel is QAR 460. https://graftonflowersqatar.com/",
     "Pastel is available.",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Melia is QAR 350.",
+    "ميليا بـ 350.",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Melia is QAR 350.",
+    "Melia بـ ٣٥٠.",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Melia is QAR 350.",
+    "Melia بـ QAR ٣٥٠.",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Order #GFTN-1234 is ready.",
+    "الطلب جاهز.",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Call +974 3348 9933.",
+    "اتصل علينا.",
     "en-ar"
   ), false);
 });

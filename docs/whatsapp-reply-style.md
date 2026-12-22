@@ -6,7 +6,7 @@ The automatic reply uses this style only while a chat is in Bot mode. A person s
 
 ## Tone
 
-Replies are short, polite, and in the customer's conversation language. English conversations stay in English. Arabic conversations use natural, warm, polite Qatari/Gulf Arabic. Greet by the time of day in Qatar (UTC+3): "Hello and good morning!", "Hi, good day!", or "Hello and good evening!".
+Replies are short, polite, and in the customer's conversation language. English conversations stay in English. Arabic conversations use natural, warm, polite Qatari/Gulf Arabic. Product names, QAR prices with Western digits, URLs, order numbers, and phone numbers stay in English exactly as written. Greet by the time of day in Qatar (UTC+3): "Hello and good morning!", "Hi, good day!", or "Hello and good evening!".
 
 If an English conversation receives an Arabic gift card note, keep the original Arabic, acknowledge it, and continue in English. Do not switch the chat to Arabic for that note alone.
 

@@ -2259,7 +2259,7 @@ function createServer(options = {}) {
     return map;
   }
 
-  async function translateText(text, direction) {
+  async function translateText(text, direction, extra) {
     const source = typeof text === "string" ? text.trim() : "";
     if (!source) return "";
     const key = configuredOpenAIKey();
@@ -2271,7 +2271,8 @@ function createServer(options = {}) {
       const payload = bot.buildTranslateRequest({
         model: configuredModel(),
         text: source,
-        direction
+        direction,
+        bot: extra && extra.bot === true
       });
       if (JSON.stringify(payload).indexOf(key) !== -1) return "";
       const result = await withTimeout(deliverOpenAI(key, payload), 8000);
@@ -2280,7 +2281,15 @@ function createServer(options = {}) {
         return "";
       }
       const translated = bot.parseTranslation(bot.completionText(result.body));
-      if (!bot.validTranslation(source, translated, direction)) {
+      let catalog = [];
+      if (direction === "en-ar") {
+        try {
+          catalog = await loadCatalog();
+        } catch (err) {
+          catalog = [];
+        }
+      }
+      if (!bot.validTranslation(source, translated, direction, catalog)) {
         console.error("translation fallback: invalid");
         return "";
       }
@@ -2414,7 +2423,7 @@ function createServer(options = {}) {
     const out = [];
     const originals = [];
     for (const message of list) {
-      const translated = await translateText(message, "en-ar");
+      const translated = await translateText(message, "en-ar", { bot: true });
       if (translated && bot.isSafeBotText(translated)) {
         out.push(translated);
         originals.push(message);

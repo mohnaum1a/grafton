@@ -17,10 +17,22 @@ const AR_EN_PROMPT = [
   "If the message is a gift card note, translate the meaning and keep any names.",
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
+const KEEP_ENGLISH_FACTS = [
+  "Keep product names, QAR prices, URLs, payment links, order numbers, and phone numbers in English exactly as they appear.",
+  "Do not translate those items into Arabic, do not transliterate product names into Arabic script, and do not convert digits to Arabic-Indic numerals.",
+  "Keep prices as Western digits plus QAR, for example Melia and QAR 350.",
+  "Keep order numbers such as #GFTN-1234, phone numbers such as +974 3348 9933, and URLs verbatim."
+].join(" ");
 const EN_QA_PROMPT = [
   "Translate this Grafton Flowers WhatsApp reply from English into natural, warm, polite Qatari/Gulf Arabic.",
   "Use everyday polite Qatari customer-service tone, not stiff textbook Modern Standard Arabic.",
-  "Preserve exact product names, QAR prices, URLs, payment links, order numbers, and phone numbers.",
+  KEEP_ENGLISH_FACTS,
+  "Return JSON only: {\"translation\":\"...\"}."
+].join(" ");
+const BOT_QA_PROMPT = [
+  "Translate this Grafton Flowers automated WhatsApp bot reply from English into natural, warm, polite Qatari/Gulf Arabic.",
+  "Use everyday polite Qatari customer-service tone, not stiff textbook Modern Standard Arabic.",
+  KEEP_ENGLISH_FACTS,
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
 const NUDGE_DELAY_MS = 60 * 60 * 1000;
@@ -285,11 +297,14 @@ function shouldTranslateOutgoing(replyLang, text, link) {
 function buildTranslateRequest(input) {
   const direction = input && input.direction === "en-ar" ? "en-ar" : "ar-en";
   const text = clipText(input && input.text, 4096);
+  const prompt = direction === "en-ar"
+    ? (input && input.bot === true ? BOT_QA_PROMPT : EN_QA_PROMPT)
+    : AR_EN_PROMPT;
   return {
     model: validModel(input && input.model),
     response_format: { type: "json_object" },
     messages: [
-      { role: "system", content: direction === "en-ar" ? EN_QA_PROMPT : AR_EN_PROMPT },
+      { role: "system", content: prompt },
       { role: "user", content: text }
     ]
   };
@@ -301,31 +316,74 @@ function parseTranslation(raw) {
   return clipText(typeof parsed.translation === "string" ? parsed.translation : "", 4096);
 }
 
-function translationKeepsFacts(source, translated) {
+function hasArabicIndicDigits(text) {
+  return /[\u0660-\u0669\u06F0-\u06F9]/.test(String(text || ""));
+}
+
+function preservedUrls(text) {
+  const found = urlsIn(text).map((url) => url.replace(/[.,;:]+$/, ""));
+  const www = String(text || "").match(/\bwww\.[^\s)]+/gi) || [];
+  for (const url of www) {
+    const clean = url.replace(/[.,;:]+$/, "");
+    if (found.indexOf(clean) === -1) found.push(clean);
+  }
+  return found;
+}
+
+function preservedProductNames(source, catalog) {
+  const names = [];
+  const src = String(source || "");
+  if (Array.isArray(catalog)) {
+    for (const product of catalog) {
+      const name = product && typeof product.name === "string" ? product.name : "";
+      if (name && new RegExp("\\b" + escapeRegExp(name) + "\\b").test(src) && names.indexOf(name) === -1) {
+        names.push(name);
+      }
+    }
+  }
+  const words = src.match(/\b[A-Z][A-Za-z0-9'-]{2,}\b/g) || [];
+  for (const word of words) {
+    if (NAME_STOP.has(word.toLowerCase())) continue;
+    if (/^(The|This|That|These|Those|Please|Would|Hello|Okay|Yes|Kindly|Sorry|Thanks|Thank|Qatar|Call|Send|Visit)$/i.test(word)) continue;
+    if (names.indexOf(word) === -1) names.push(word);
+  }
+  return names;
+}
+
+function translationKeepsFacts(source, translated, catalog) {
   const out = String(translated || "");
   if (!out) return false;
   const src = String(source || "");
-  for (const url of urlsIn(src)) {
-    const clean = url.replace(/[.,;:]+$/, "");
-    if (out.indexOf(clean) === -1) return false;
+  if (/\d/.test(src) && hasArabicIndicDigits(out)) return false;
+  for (const url of preservedUrls(src)) {
+    if (out.indexOf(url) === -1) return false;
   }
   const prices = src.match(/QAR\s*\d+/gi) || [];
   for (const price of prices) {
-    const amount = price.replace(/[^\d]/g, "");
-    if (amount && !new RegExp("QAR\\s*" + amount, "i").test(out) && out.indexOf(amount) === -1) return false;
+    if (out.indexOf(price) === -1) return false;
   }
   const phones = src.match(/\+?\d[\d\s-]{6,20}\d/g) || [];
   for (const phone of phones) {
-    const digits = phone.replace(/\D/g, "");
-    if (digits.length >= 8 && out.replace(/\D/g, "").indexOf(digits) === -1) return false;
+    if (out.indexOf(phone) === -1) return false;
+  }
+  const orders = src.match(/#?[A-Z]{2,}[A-Z0-9]*-\d+/g) || [];
+  for (const order of orders) {
+    if (out.indexOf(order) === -1) return false;
+  }
+  for (const name of preservedProductNames(src, catalog)) {
+    if (!new RegExp("\\b" + escapeRegExp(name) + "\\b").test(out)) return false;
+  }
+  const digits = src.match(/\d+/g) || [];
+  for (const amount of digits) {
+    if (out.indexOf(amount) === -1) return false;
   }
   return true;
 }
 
-function validTranslation(source, translated, direction) {
+function validTranslation(source, translated, direction, catalog) {
   const text = clipText(translated, 4096);
   if (!text) return false;
-  if (!translationKeepsFacts(source, text)) return false;
+  if (!translationKeepsFacts(source, text, catalog)) return false;
   if (direction === "en-ar" && /[A-Za-z]/.test(String(source || "")) && !hasArabic(text)) return false;
   if (containsPaymentLink(text) && !containsPaymentLink(source)) return false;
   return true;
@@ -1444,6 +1502,8 @@ module.exports = {
   parseTranslation,
   translationKeepsFacts,
   validTranslation,
+  EN_QA_PROMPT,
+  BOT_QA_PROMPT,
   SHADOW_NIGHT_TEXT,
   windowOpen,
   greetingFor,

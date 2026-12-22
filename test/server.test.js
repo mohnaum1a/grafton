@@ -4696,6 +4696,9 @@ test("an English reply is translated to Qatari Arabic on Send and both texts sta
     assert.equal(sent.status, 200);
     const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
     assert.equal(outbound[outbound.length - 1], "حاضر. The roses are ready. Pastel is QAR 460.");
+    assert.match(outbound[outbound.length - 1], /Pastel/);
+    assert.match(outbound[outbound.length - 1], /QAR 460/);
+    assert.doesNotMatch(outbound[outbound.length - 1], /[٠-٩]/);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
     assert.equal(agent.text, "حاضر. The roses are ready. Pastel is QAR 460.");
@@ -4751,6 +4754,45 @@ test("the reply language toggle can keep an English send as typed", async () => 
     }), auth);
     assert.equal(asTyped.status, 200);
     assert.equal(seen[seen.length - 1].text.body, "الورد جاهز");
+  });
+});
+
+test("outgoing translation is rejected when English facts are rewritten", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG.concat([{ name: "Melia", url: "https://graftonflowersqatar.com/en/product/melia", image: "https://graftonflowersqatar.com/api/media/melia/640.webp", priceQar: 350 }]),
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.FACTS");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /Melia is QAR 350/.test(parts.user)) {
+        return modelBody(JSON.stringify({ translation: "ميليا بـ ٣٥٠ ريال." }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.ARFACTS", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const before = seen.filter((item) => item && item.text && item.text.body).length;
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "Melia is QAR 350. Order #GFTN-1234. Call +974 3348 9933."
+    }), auth);
+    assert.equal(sent.status, 502);
+    assert.equal(JSON.parse(sent.body.toString("utf8")).error, "translation_failed");
+    assert.equal(seen.filter((item) => item && item.text && item.text.body).length, before);
   });
 });
 
@@ -4872,6 +4914,7 @@ test("the bot replies in Qatari Arabic for an Arabic conversation and shadow sug
     assert.ok(botTexts.length >= 1);
     assert.ok(botTexts.every((text) => /[\u0600-\u06FF]/.test(text)));
     assert.equal(botTexts.some((text) => /Arabic customer service is currently unavailable/.test(text)), false);
+    assert.ok(botTexts.every((text) => !/[٠-٩]/.test(text)));
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
     const botMessages = listed.chats[0].messages.filter((item) => item.staffId === "bot");
     assert.ok(botMessages.length >= 1);
