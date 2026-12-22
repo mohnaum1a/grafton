@@ -108,7 +108,8 @@
       return prefix + (filename ? "PDF · " + filename : "PDF");
     }
     if (m.type === "document") return prefix + (m.text || "Document");
-    return prefix + (m.link ? "Payment link sent" : (m.text || ""));
+    const shown = m.from === "customer" && m.translation ? m.translation : (m.text || "");
+    return prefix + (m.link ? "Payment link sent" : shown);
   }
   function parseSelected() {
     const m = (location.hash || "").match(/^#chat=(.+)$/);
@@ -198,11 +199,12 @@
     let body;
     if (m.type === "image") {
       const caption = imageCaption(m);
+      const shownCaption = translatedCaption(m, caption, "Image: ");
       const url = m.image ? safePhotoUrl(m.image.url) : "";
       const photo = url
-        ? '<a class="photo-link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" title="View full size"><img class="photo" src="' + esc(url) + '" alt="' + esc(caption || "Photo") + '"></a>'
+        ? '<a class="photo-link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" title="View full size"><img class="photo" src="' + esc(url) + '" alt="' + esc(shownCaption || caption || "Photo") + '"></a>'
         : '<div class="photo-missing">📷 Photo</div>';
-      body = photo + (caption ? '<div class="photo-caption">' + esc(caption) + "</div>" : "");
+      body = photo + captionBlock(shownCaption, caption, m);
     } else if (m.type === "audio") {
       const url = m.audio ? safeAudioUrl(m.audio.url) : "";
       body = url
@@ -214,7 +216,7 @@
       body = url
         ? '<video class="clip" controls preload="metadata" src="' + esc(url) + '"></video>'
         : '<div class="video-missing">This video couldn\'t be loaded.</div>';
-      if (caption) body += '<div class="video-caption">' + esc(caption) + "</div>";
+      if (caption || m.translation) body += captionBlock(translatedCaption(m, caption, "Video: "), caption, m, "video-caption");
     } else if (isPdfMessage(m)) {
       const filename = pdfFilename(m) || "document.pdf";
       const caption = pdfCaption(m);
@@ -222,9 +224,13 @@
       const file = url
         ? '<div class="pdf-file"><span class="pdf-name">' + esc(filename) + '</span><span class="pdf-actions"><a class="pdf-open" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open</a><a class="pdf-download" href="' + esc(url) + '?download=1" download="' + esc(filename) + '">Download</a></span></div>'
         : '<div class="pdf-missing">This PDF couldn\'t be loaded.</div><div class="pdf-name">' + esc(filename) + "</div>";
-      body = file + (caption ? '<div class="pdf-caption">' + esc(caption) + "</div>" : "");
+      body = file + captionBlock(translatedCaption(m, caption, "PDF: "), caption, m, "pdf-caption");
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
+    } else if (m.from === "customer" && m.translation) {
+      body = '<div class="translated">' + esc(m.translation) + '</div><div class="original" dir="rtl">' + esc(m.text) + "</div>";
+    } else if (m.from === "agent" && m.originalEnglish) {
+      body = '<div class="sent-text" dir="rtl">' + esc(m.text) + '</div><div class="original">' + esc(m.originalEnglish) + "</div>";
     } else {
       body = esc(m.text);
     }
@@ -246,10 +252,38 @@
     const placeholder = opts.attach
       ? "Type a reply, or a caption for a photo, PDF, or video (Enter to send, Shift+Enter for a new line)"
       : "Type a reply (Enter to send, Shift+Enter for a new line)";
+    const lang = opts.replyLang === "ar" ? "ar" : "en";
+    const langToggle = opts.langToggle
+      ? '<div class="lang-row"><span class="lang-label">Reply language</span><div class="seg" role="group" aria-label="Reply language">' +
+        '<button type="button" class="lang' + (lang === "en" ? " on" : "") + '" data-reply-lang="en"' + off + ">English</button>" +
+        '<button type="button" class="lang' + (lang === "ar" ? " on" : "") + '" data-reply-lang="ar"' + off + ">Qatari Arabic</button></div></div>" +
+        (lang === "ar" ? '<div class="translate-hint" id="translateHint">This reply will be translated to Qatari Arabic on Send.</div>' : "")
+      : "";
     return '<div class="composer">' +
       '<div class="pay-box' + highlight + '"><label for="payUrl">Send manual payment link</label>' +
       '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link, e.g. https://example.com/pay/sample"' + off + '><button class="green" id="sendPay"' + off + ">Send payment link</button></div><div class=\"err\" id=\"payErr\"></div></div>" +
-      "<div>" + attach + "<label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"" + placeholder + "\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
+      "<div>" + attach + langToggle + "<label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"" + placeholder + "\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
+  }
+
+  function translatedCaption(m, caption, prefix) {
+    if (m && m.from === "agent" && m.originalEnglish) return caption;
+    if (!m || !m.translation) return caption;
+    const translated = m.translation;
+    if (prefix && translated.indexOf(prefix) === 0) return translated.slice(prefix.length);
+    if (translated === "Image" || translated === "Video" || translated === "PDF") return "";
+    return translated;
+  }
+
+  function captionBlock(shown, original, m, className) {
+    const cls = className || "photo-caption";
+    if (m && m.from === "agent" && m.originalEnglish) {
+      return (shown ? '<div class="' + cls + '" dir="rtl">' + esc(shown) + "</div>" : "") +
+        '<div class="original">' + esc(m.originalEnglish) + "</div>";
+    }
+    if (m && m.from === "customer" && m.translation && original && original !== shown) {
+      return '<div class="' + cls + '">' + esc(shown) + '</div><div class="original" dir="rtl">' + esc(original) + "</div>";
+    }
+    return shown ? '<div class="' + cls + '">' + esc(shown) + "</div>" : "";
   }
 
   function modeControls(human) {
@@ -296,7 +330,7 @@
       html += '<div class="locked">🤖 The bot is handling this chat. It does not send a payment link. Switch to <b>Human</b> to reply or send a payment link.</div>';
     } else {
       if (!sendingConfigured) html += '<div class="locked">Sending is not configured.</div>';
-      html += composerHtml({ enabled: sendingConfigured, replyError: true, attach: true });
+      html += composerHtml({ enabled: sendingConfigured, replyError: true, attach: true, langToggle: true, replyLang: c.replyLang === "ar" ? "ar" : "en" });
     }
     el.innerHTML = html;
     paintPhotoPreview();
@@ -445,7 +479,9 @@
           ? "Enter a valid link starting with http:// or https://"
           : data && data.error === "store_failed"
             ? "The reply was sent, but it could not be saved in the inbox."
-            : "The reply was not sent.");
+            : data && data.error === "translation_failed"
+              ? "The reply was not translated, so it was not sent. Switch to English to send it as typed."
+              : "The reply was not sent.");
         if (button) button.disabled = false;
         return;
       }
@@ -563,7 +599,9 @@
           ? "Choose a JPEG, PNG, or WebP image up to 5 MB."
           : body && body.error === "store_failed"
             ? "The photo was sent, but it could not be saved in the inbox."
-            : "The photo was not sent.");
+            : body && body.error === "translation_failed"
+              ? "The caption was not translated, so the photo was not sent. Switch to English to send it as typed."
+              : "The photo was not sent.");
         if (button) button.disabled = false;
         return;
       }
@@ -657,7 +695,9 @@
             ? "That PDF is larger than 100 MB."
             : body && body.error === "store_failed"
               ? "The PDF was sent, but it could not be saved in the inbox."
-              : "The PDF was not sent.");
+              : body && body.error === "translation_failed"
+                ? "The caption was not translated, so the PDF was not sent. Switch to English to send it as typed."
+                : "The PDF was not sent.");
         if (button) button.disabled = false;
         return;
       }
@@ -760,7 +800,9 @@
             ? "That video is larger than 16 MB."
             : body && body.error === "store_failed"
               ? "The video was sent, but it could not be saved in the inbox."
-              : "The video was not sent.");
+              : body && body.error === "translation_failed"
+                ? "The caption was not translated, so the video was not sent. Switch to English to send it as typed."
+                : "The video was not sent.");
         if (button) button.disabled = false;
         return;
       }
@@ -824,6 +866,7 @@
     const c = byId(selected); if (!c) return;
     if (c.source === "whatsapp") {
       if (t.dataset.mode) updateChat(c, { mode: t.dataset.mode });
+      else if (t.dataset.replyLang) updateChat(c, { replyLang: t.dataset.replyLang });
       else if (t.id === "handBack") updateChat(c, { mode: "bot" });
       else if (t.id === "sendReply") sendWhatsAppReply(c);
       else if (t.id === "sendPay") sendWhatsAppPay(c);

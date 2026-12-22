@@ -100,6 +100,7 @@ function createServer(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(__dirname, "webhook-data");
   const eventsFile = path.join(dataDir, "events.jsonl");
   const repliesFile = path.join(dataDir, "replies.jsonl");
+  const translationsFile = path.join(dataDir, "translations.jsonl");
   const stateFile = path.join(dataDir, "inbox-state.json");
   const shadowFile = path.join(dataDir, "shadow-mode.json");
   const sessionsFile = path.join(dataDir, "sessions.json");
@@ -625,6 +626,13 @@ function createServer(options = {}) {
     if (!token) return { status: 503, body: { error: "sending_not_configured" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
 
+    const prepared = await prepareOutboundText(phone, text, link);
+    if (!prepared.ok) return { status: 502, body: { error: prepared.error || "translation_failed" } };
+    const outbound = prepared.text;
+    if (!outbound || outbound.length > MAX_OUTBOUND) {
+      return { status: 400, body: { error: "invalid_message" } };
+    }
+
     const payload = {
       messaging_product: "whatsapp",
       recipient_type: "individual",
@@ -632,7 +640,7 @@ function createServer(options = {}) {
       type: "text",
       text: {
         preview_url: link,
-        body: text
+        body: outbound
       }
     };
     const delivered = await deliverWhatsApp(token, payload);
@@ -640,11 +648,12 @@ function createServer(options = {}) {
     const record = {
       sentAt: new Date().toISOString(),
       phone,
-      text,
+      text: outbound,
       link,
       staffId: actor.id,
       staffName: actor.name
     };
+    if (prepared.originalEnglish) record.originalEnglish = prepared.originalEnglish;
     try {
       fs.appendFileSync(repliesFile, JSON.stringify(record) + "\n");
     } catch (err) {
@@ -676,6 +685,11 @@ function createServer(options = {}) {
     if (!token) return { status: 503, body: { error: "sending_not_configured" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
 
+    const preparedCaption = await prepareOutboundText(phone, caption, false);
+    if (!preparedCaption.ok) return { status: 502, body: { error: preparedCaption.error || "translation_failed" } };
+    const outboundCaption = preparedCaption.text;
+    if (outboundCaption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+
     let uploadedId = "";
     try {
       const uploaded = await deliverMediaUpload(token, {
@@ -690,7 +704,7 @@ function createServer(options = {}) {
     if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
 
     const image = { id: uploadedId };
-    if (caption) image.caption = caption;
+    if (outboundCaption) image.caption = outboundCaption;
     let delivered;
     try {
       delivered = await deliverWhatsApp(token, {
@@ -708,17 +722,20 @@ function createServer(options = {}) {
     try {
       const stored = writeMediaFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
       if (!stored) return { status: 500, body: { error: "store_failed" } };
-      fs.appendFileSync(repliesFile, JSON.stringify({
+      const imageRecord = {
         sentAt: new Date().toISOString(),
         phone,
-        text: caption ? "Image: " + caption : "Image",
+        text: outboundCaption ? "Image: " + outboundCaption : "Image",
         link: false,
         type: "image",
         mediaKey: stored.key,
         mimeType,
+        caption: outboundCaption,
         staffId: actor.id,
         staffName: actor.name
-      }) + "\n");
+      };
+      if (preparedCaption.originalEnglish) imageRecord.originalEnglish = preparedCaption.originalEnglish;
+      fs.appendFileSync(repliesFile, JSON.stringify(imageRecord) + "\n");
     } catch (err) {
       return { status: 500, body: { error: "store_failed" } };
     }
@@ -754,6 +771,11 @@ function createServer(options = {}) {
     if (!token) return { status: 503, body: { error: "sending_not_configured" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
 
+    const preparedCaption = await prepareOutboundText(phone, caption, false);
+    if (!preparedCaption.ok) return { status: 502, body: { error: preparedCaption.error || "translation_failed" } };
+    const outboundCaption = preparedCaption.text;
+    if (outboundCaption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+
     let uploadedId = "";
     try {
       const uploaded = await deliverMediaUpload(token, {
@@ -768,7 +790,7 @@ function createServer(options = {}) {
     if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
 
     const document = { id: uploadedId, filename };
-    if (caption) document.caption = caption;
+    if (outboundCaption) document.caption = outboundCaption;
     let delivered;
     try {
       delivered = await deliverWhatsApp(token, {
@@ -786,19 +808,21 @@ function createServer(options = {}) {
     try {
       const stored = writePdfFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
       if (!stored) return { status: 500, body: { error: "store_failed" } };
-      fs.appendFileSync(repliesFile, JSON.stringify({
+      const documentRecord = {
         sentAt: new Date().toISOString(),
         phone,
-        text: caption ? "PDF: " + caption : "PDF: " + filename,
+        text: outboundCaption ? "PDF: " + outboundCaption : "PDF: " + filename,
         link: false,
         type: "document",
         mediaKey: stored.key,
         mimeType,
         filename,
-        caption,
+        caption: outboundCaption,
         staffId: actor.id,
         staffName: actor.name
-      }) + "\n");
+      };
+      if (preparedCaption.originalEnglish) documentRecord.originalEnglish = preparedCaption.originalEnglish;
+      fs.appendFileSync(repliesFile, JSON.stringify(documentRecord) + "\n");
     } catch (err) {
       return { status: 500, body: { error: "store_failed" } };
     }
@@ -833,6 +857,11 @@ function createServer(options = {}) {
     if (!token) return { status: 503, body: { error: "sending_not_configured" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
 
+    const preparedCaption = await prepareOutboundText(phone, caption, false);
+    if (!preparedCaption.ok) return { status: 502, body: { error: preparedCaption.error || "translation_failed" } };
+    const outboundCaption = preparedCaption.text;
+    if (outboundCaption.length > MAX_CAPTION) return { status: 400, body: { error: "invalid_message" } };
+
     let uploadedId = "";
     try {
       const uploaded = await deliverMediaUpload(token, {
@@ -847,7 +876,7 @@ function createServer(options = {}) {
     if (!uploadedId) return { status: 502, body: { error: "send_failed" } };
 
     const video = { id: uploadedId };
-    if (caption) video.caption = caption;
+    if (outboundCaption) video.caption = outboundCaption;
     let delivered;
     try {
       delivered = await deliverWhatsApp(token, {
@@ -865,18 +894,20 @@ function createServer(options = {}) {
     try {
       const stored = writeVideoFile(mediaDir, mediaKeyFor(uploadedId), bytes, mimeType);
       if (!stored) return { status: 500, body: { error: "store_failed" } };
-      fs.appendFileSync(repliesFile, JSON.stringify({
+      const videoRecord = {
         sentAt: new Date().toISOString(),
         phone,
-        text: caption ? "Video: " + caption : "Video",
+        text: outboundCaption ? "Video: " + outboundCaption : "Video",
         link: false,
         type: "video",
         mediaKey: stored.key,
         mimeType,
-        caption,
+        caption: outboundCaption,
         staffId: actor.id,
         staffName: actor.name
-      }) + "\n");
+      };
+      if (preparedCaption.originalEnglish) videoRecord.originalEnglish = preparedCaption.originalEnglish;
+      fs.appendFileSync(repliesFile, JSON.stringify(videoRecord) + "\n");
     } catch (err) {
       return { status: 500, body: { error: "store_failed" } };
     }
@@ -971,7 +1002,7 @@ function createServer(options = {}) {
     try {
       sendingConfigured = Boolean(configuredAccessToken());
       state = loadState();
-      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
+      chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir, translationMap());
     } catch (err) {
       writeJson(res, 500, {
         chats: [],
@@ -1022,7 +1053,7 @@ function createServer(options = {}) {
     const phone = phoneFromChatId(obj.id);
     if (!phone) return { status: 400, body: { error: "invalid_chat" } };
     if (!knownInboundPhone(phone)) return { status: 404, body: { error: "not_found" } };
-    const keys = ["mode", "assignee", "addLabel", "removeLabel", "read"].filter((key) => (
+    const keys = ["mode", "assignee", "addLabel", "removeLabel", "read", "replyLang"].filter((key) => (
       Object.prototype.hasOwnProperty.call(obj, key)
     ));
     if (keys.length !== 1) return { status: 400, body: { error: "invalid_chat" } };
@@ -1056,6 +1087,11 @@ function createServer(options = {}) {
     } else if (key === "read") {
       if (obj.read !== true) return { status: 400, body: { error: "invalid_chat" } };
       chat.unread = 0;
+    } else if (key === "replyLang") {
+      const replyLang = obj.replyLang === "ar" ? "ar" : obj.replyLang === "en" ? "en" : "";
+      if (!replyLang) return { status: 400, body: { error: "invalid_language" } };
+      chat.replyLang = replyLang;
+      chat.replyLangOverride = true;
     } else {
       const label = cleanLabel(obj.removeLabel);
       if (!label) return { status: 400, body: { error: "invalid_label" } };
@@ -1069,7 +1105,9 @@ function createServer(options = {}) {
         mode: chat.mode,
         assignee: chat.assignee,
         labels: chat.labels.slice(),
-        unread: chat.unread
+        unread: chat.unread,
+        customerLang: bot.normalizeLang(chat.customerLang),
+        replyLang: bot.normalizeLang(chat.replyLang || chat.customerLang)
       }
     };
   }
@@ -1095,7 +1133,7 @@ function createServer(options = {}) {
     return loadShadow().enabled === true;
   }
 
-  const SHADOW_NIGHT_TEXT = "Thank you for contacting us. We are closed at the moment. You can place your order on www.graftonflowersqatar.com for delivery tomorrow between 10 AM and 9 PM. Thank you.";
+  const SHADOW_NIGHT_TEXT = bot.SHADOW_NIGHT_TEXT;
 
   function handleShadow(req, res) {
     if (req.method === "GET" || req.method === "HEAD") {
@@ -1443,6 +1481,18 @@ function createServer(options = {}) {
     } catch (err) {
       console.error("video save failed");
     }
+    try {
+      await persistIncomingTranslations(items);
+    } catch (err) {
+      console.error("translation save failed");
+    }
+    try {
+      await enqueueState(() => {
+        updateChatLanguages(items);
+      });
+    } catch (err) {
+      console.error("language update failed");
+    }
     const groups = new Map();
     for (const item of items) {
       if (!groups.has(item.phone)) groups.set(item.phone, []);
@@ -1534,27 +1584,30 @@ function createServer(options = {}) {
       if (ids.length && ids.every((id) => seen.has(id))) return;
     }
 
-    const text = batch.map((item) => item.text).filter((item) => item && item !== "Message").join("\n");
+    const originalText = batch.map((item) => item.text).filter((item) => item && item !== "Message").join("\n");
+    const text = englishForBatch(batch) || originalText;
     const latest = batch[batch.length - 1] || {};
     const hasImage = batch.some((item) => item.type === "image");
     const messageAt = batch.reduce((max, item) => Math.max(max, item.t || 0), 0);
     const transcript = transcriptFor(phone, state);
+    const customerLang = bot.normalizeLang(state.chats[phone] && state.chats[phone].customerLang);
+    const previousGift = bot.normalizeOrder(state.chats[phone] && state.chats[phone].order).giftCard;
     const input = {
       text,
       type: hasImage ? "image" : latest.type,
       hasImage,
       now: new Date(nowMs()),
       firstReply: !transcript.some((item) => item.from === "agent"),
-      arabic: bot.hasArabic(text),
       order: state.chats[phone] && state.chats[phone].order,
       catalog: [],
       model: undefined
     };
 
-    if (bot.blockReason(text)) {
-      const decision = bot.resolveTurn(input);
+    if (bot.blockReason(text) || bot.blockReason(originalText)) {
+      const decision = bot.resolveTurn(Object.assign({}, input, { text: bot.blockReason(text) ? text : originalText }));
+      keepOriginalGiftCard(decision, previousGift, originalText);
       if (quiet) {
-        await storeShadowSuggestion(phone, ids, text, decision, transcript, []);
+        await storeShadowSuggestion(phone, ids, originalText, decision, transcript, []);
         await maybeShadowNightNotice(phone);
         return;
       }
@@ -1607,16 +1660,18 @@ function createServer(options = {}) {
       input.order = modelChat.order;
       decision = bot.resolveTurn(input);
     }
+    keepOriginalGiftCard(decision, previousGift, originalText);
     if (!quiet && !currentBotChat(phone)) return;
     if (quiet) {
       let messages = [];
       let action = decision.action;
       if (action === "send" && bot.isSafeBotText(decision.text)) {
         messages = await wordMessages(decision.text, transcript, input.catalog);
+        messages = (await localizeBotMessages(messages, customerLang)).messages;
       } else if (action === "send") {
         action = "handover";
       }
-      storeShadowSuggestion(phone, ids, text, Object.assign({}, decision, { action }), transcript, messages);
+      storeShadowSuggestion(phone, ids, originalText, Object.assign({}, decision, { action }), transcript, messages);
       await maybeShadowNightNotice(phone);
       return;
     }
@@ -1642,11 +1697,13 @@ function createServer(options = {}) {
       }, ids);
       return;
     }
-    const messages = await wordMessages(decision.text, transcript, input.catalog);
+    const worded = await wordMessages(decision.text, transcript, input.catalog);
+    const localized = await localizeBotMessages(worded, customerLang);
+    const messages = localized.messages;
     let sentOk = false;
     for (let i = 0; i < messages.length; i++) {
       if (i) await waitBubble(messages[i]);
-      const sent = await sendBotMessage(phone, messages[i]);
+      const sent = await sendBotMessage(phone, messages[i], localized.originals[i] || "");
       if (!sent.ok) {
         if (!sentOk && sent.blocked) {
           applyBotDecision(loadState(), phone, {
@@ -1761,7 +1818,9 @@ function createServer(options = {}) {
     const state = loadState();
     const existing = state.chats && state.chats[phone];
     if (existing && existing.shadowNightWindow === key) return;
-    const sent = await sendBotMessage(phone, SHADOW_NIGHT_TEXT);
+    const lang = bot.normalizeLang(existing && existing.customerLang);
+    const localized = await localizeBotMessages([SHADOW_NIGHT_TEXT], lang);
+    const sent = await sendBotMessage(phone, localized.messages[0], localized.originals[0] || "");
     if (!sent.ok) return;
     const fresh = loadState();
     if (fresh.unreadable || !fresh.chats) return;
@@ -1783,11 +1842,13 @@ function createServer(options = {}) {
         if (String(phone).endsWith("66635344")) continue;
         const text = bot.nudgeText();
         if (!bot.isSafeBotText(text)) continue;
-        const messages = await wordMessages(text, transcriptFor(phone, state), []);
+        const worded = await wordMessages(text, transcriptFor(phone, state), []);
+        const localized = await localizeBotMessages(worded, chat.customerLang);
+        const messages = localized.messages;
         let nudged = false;
         for (let i = 0; i < messages.length; i++) {
           if (i) await waitBubble(messages[i]);
-          const sent = await sendBotMessage(phone, messages[i]);
+          const sent = await sendBotMessage(phone, messages[i], localized.originals[i] || "");
           if (!sent.ok) break;
           nudged = true;
         }
@@ -1802,10 +1863,13 @@ function createServer(options = {}) {
 
   function transcriptFor(phone, state) {
     try {
-      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
+      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir, translationMap());
       const chat = chats.find((item) => item.id === "wa:" + phone);
       if (!chat) return [];
-      return chat.messages.slice(-12).map((item) => ({ from: item.from, text: item.text }));
+      return chat.messages.slice(-12).map((item) => ({
+        from: item.from,
+        text: item.from === "customer" && item.translation ? item.translation : (item.originalEnglish || item.text)
+      }));
     } catch (err) {
       return [];
     }
@@ -2155,7 +2219,7 @@ function createServer(options = {}) {
     return phones;
   }
 
-  async function sendBotMessage(phone, text) {
+  async function sendBotMessage(phone, text, originalEnglish) {
     if (String(phone).endsWith("66635344")) return { ok: false, blocked: true };
     if (!bot.isSafeBotText(text)) return { ok: false, blocked: true };
     const token = configuredAccessToken();
@@ -2169,18 +2233,224 @@ function createServer(options = {}) {
     });
     if (!acceptedWhatsApp(delivered)) return { ok: false, reason: "send_failed" };
     try {
-      fs.appendFileSync(repliesFile, JSON.stringify({
+      const record = {
         sentAt: new Date().toISOString(),
         phone,
         text,
         link: false,
         staffId: "bot",
         staffName: "Bot"
-      }) + "\n");
+      };
+      if (originalEnglish && originalEnglish !== text) record.originalEnglish = originalEnglish;
+      fs.appendFileSync(repliesFile, JSON.stringify(record) + "\n");
     } catch (err) {
       return { ok: true, stored: false };
     }
     return { ok: true };
+  }
+
+  function translationMap() {
+    const map = new Map();
+    for (const line of loadTailLines(translationsFile)) {
+      const parsed = parseTranslationLine(line);
+      if (!parsed) continue;
+      map.set(parsed.phone + ":" + parsed.id, parsed);
+    }
+    return map;
+  }
+
+  async function translateText(text, direction, extra) {
+    const source = typeof text === "string" ? text.trim() : "";
+    if (!source) return "";
+    const key = configuredOpenAIKey();
+    if (!key) {
+      console.error("translation fallback: missing_key");
+      return "";
+    }
+    try {
+      const payload = bot.buildTranslateRequest({
+        model: configuredModel(),
+        text: source,
+        direction,
+        bot: extra && extra.bot === true
+      });
+      if (JSON.stringify(payload).indexOf(key) !== -1) return "";
+      const result = await withTimeout(deliverOpenAI(key, payload), 8000);
+      if (!result || result.status < 200 || result.status >= 300) {
+        console.error("translation fallback: model_error");
+        return "";
+      }
+      const translated = bot.parseTranslation(bot.completionText(result.body));
+      let catalog = [];
+      if (direction === "en-ar") {
+        try {
+          catalog = await loadCatalog();
+        } catch (err) {
+          catalog = [];
+        }
+      }
+      if (!bot.validTranslation(source, translated, direction, catalog)) {
+        console.error("translation fallback: invalid");
+        return "";
+      }
+      return translated;
+    } catch (err) {
+      console.error("translation fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));
+      return "";
+    }
+  }
+
+  function inboundTranslateSource(item) {
+    if (!item) return "";
+    const text = typeof item.text === "string" ? item.text : "";
+    if (item.type === "image" && text.indexOf("Image: ") === 0) return text.slice(7);
+    if (item.type === "video" && text.indexOf("Video: ") === 0) return text.slice(7);
+    if (item.type === "document" && text.indexOf("PDF: ") === 0) return text.slice(5);
+    return text;
+  }
+
+  async function persistIncomingTranslations(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    const existing = translationMap();
+    for (const item of items) {
+      if (!item || !item.phone || !item.id) continue;
+      const original = inboundTranslateSource(item);
+      if (!original || !bot.hasArabic(original)) continue;
+      const key = item.phone + ":" + item.id;
+      if (existing.has(key)) continue;
+      const english = await translateText(original, "ar-en");
+      if (!english) continue;
+      const record = {
+        at: new Date(nowMs()).toISOString(),
+        phone: item.phone,
+        id: item.id,
+        original,
+        english
+      };
+      try {
+        fs.appendFileSync(translationsFile, JSON.stringify(record) + "\n");
+        existing.set(key, record);
+      } catch (err) {
+        console.error("translation save failed");
+      }
+    }
+  }
+
+  function lastShopTextFor(phone) {
+    try {
+      const state = loadState();
+      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir, translationMap());
+      const chat = chats.find((item) => item.id === "wa:" + phone);
+      if (!chat) return "";
+      for (let i = chat.messages.length - 1; i >= 0; i -= 1) {
+        const message = chat.messages[i];
+        if (message && message.from === "agent") return message.originalEnglish || message.text || "";
+      }
+    } catch (err) {
+      return "";
+    }
+    return "";
+  }
+
+  function hasPriorCustomerMessage(phone, batch) {
+    const ids = new Set((Array.isArray(batch) ? batch : []).map((item) => item && item.id).filter(Boolean));
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      for (const item of inboundMessages(parsed.body, parsed.receivedAt)) {
+        if (item.phone === phone && item.id && !ids.has(item.id)) return true;
+      }
+    }
+    return false;
+  }
+
+  function updateChatLanguages(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    const state = loadState();
+    if (state.unreadable || !state.chats) return;
+    const grouped = new Map();
+    for (const item of items) {
+      if (!item || !item.phone || item.type === "system") continue;
+      if (!grouped.has(item.phone)) grouped.set(item.phone, []);
+      grouped.get(item.phone).push(item);
+    }
+    if (!grouped.size) return;
+    for (const [phone, batch] of grouped) {
+      const chat = ensureChatState(state, phone);
+      const text = batch.map((item) => item.text).filter(Boolean).join("\n");
+      const order = chat.order && typeof chat.order === "object" ? chat.order : {};
+      const next = bot.nextCustomerLang({
+        currentLang: chat.customerLang,
+        text,
+        stage: typeof order.stage === "string" ? order.stage : "",
+        lastShopText: lastShopTextFor(phone),
+        priorCustomerMessages: chat.customerLangSeen === true || hasPriorCustomerMessage(phone, batch)
+      });
+      chat.customerLang = next;
+      chat.customerLangSeen = true;
+      if (chat.replyLangOverride !== true) chat.replyLang = next;
+    }
+    saveState(state);
+  }
+
+  function englishForBatch(batch) {
+    const map = translationMap();
+    return (Array.isArray(batch) ? batch : []).map((item) => {
+      const original = item && typeof item.text === "string" ? item.text : "";
+      if (!original || original === "Message") return "";
+      const found = item && item.id ? map.get(item.phone + ":" + item.id) : null;
+      if (found && found.english) {
+        if (item.type === "image" && original.indexOf("Image: ") === 0) return "Image: " + found.english;
+        if (item.type === "video" && original.indexOf("Video: ") === 0) return "Video: " + found.english;
+        if (item.type === "document" && original.indexOf("PDF: ") === 0) return "PDF: " + found.english;
+        return found.english;
+      }
+      return bot.englishStandIn(original);
+    }).filter((item) => item && item !== "Message").join("\n");
+  }
+
+  function keepOriginalGiftCard(decision, previousGift, originalText) {
+    if (!decision || !decision.order) return;
+    if (previousGift !== null) return;
+    if (!decision.order.giftCard) return;
+    if (!bot.hasArabic(originalText)) return;
+    decision.order.giftCard = String(originalText || "").slice(0, 500);
+  }
+
+  async function localizeBotMessages(messages, lang) {
+    const list = Array.isArray(messages) ? messages : [];
+    if (bot.normalizeLang(lang) !== "ar") return { messages: list.slice(), originals: list.map(() => "") };
+    const out = [];
+    const originals = [];
+    for (const message of list) {
+      const translated = await translateText(message, "en-ar", { bot: true });
+      if (translated && bot.isSafeBotText(translated)) {
+        out.push(translated);
+        originals.push(message);
+      } else {
+        out.push(message);
+        originals.push("");
+      }
+    }
+    return { messages: out, originals };
+  }
+
+  function chatReplyLang(phone) {
+    const state = loadState();
+    const chat = state.chats && state.chats[phone];
+    if (!chat) return "en";
+    if (chat.replyLang === "ar" || chat.replyLang === "en") return chat.replyLang;
+    return bot.normalizeLang(chat.customerLang);
+  }
+
+  async function prepareOutboundText(phone, text, link) {
+    const source = typeof text === "string" ? text : "";
+    if (!bot.shouldTranslateOutgoing(chatReplyLang(phone), source, link)) {
+      return { ok: true, text: source, originalEnglish: "" };
+    }
+    const translated = await translateText(source, "en-ar");
+    if (!translated) return { ok: false, error: "translation_failed", text: "", originalEnglish: "" };
+    return { ok: true, text: translated, originalEnglish: source };
   }
 
   migrateExistingChats();
@@ -2389,6 +2659,10 @@ function ensureChatState(state, phone) {
   chat.notes = Array.isArray(chat.notes) ? chat.notes : [];
   chat.unread = normalizeUnread(chat.unread);
   chat.seenCustomerIds = normalizeSeen(chat.seenCustomerIds);
+  chat.customerLang = bot.normalizeLang(chat.customerLang);
+  if (chat.replyLang !== "ar" && chat.replyLang !== "en") chat.replyLang = chat.customerLang;
+  chat.replyLangOverride = chat.replyLangOverride === true;
+  chat.customerLangSeen = chat.customerLangSeen === true;
   state.chats[phone] = chat;
   return chat;
 }
@@ -2420,7 +2694,7 @@ function tokenMatches(provided, expected) {
   return crypto.timingSafeEqual(left, right);
 }
 
-function buildChats(lines, replyLines, state, staff, mediaDir) {
+function buildChats(lines, replyLines, state, staff, mediaDir, translations) {
   const names = new Map();
   const messages = [];
   const seen = new Set();
@@ -2435,6 +2709,10 @@ function buildChats(lines, replyLines, state, staff, mediaDir) {
       for (const msg of value.messages) {
         const item = messageItem(msg, parsed.receivedAt, seen);
         if (!item) continue;
+        if (item.id && translations && typeof translations.get === "function") {
+          const found = translations.get(item.phone + ":" + item.id);
+          if (found && found.english) item.translation = found.english;
+        }
         messages.push(item);
         if (!inboundByPhone.has(item.phone)) inboundByPhone.set(item.phone, []);
         inboundByPhone.get(item.phone).push(item);
@@ -2491,9 +2769,27 @@ function replyItems(lines, inboundByPhone) {
     if (typeof reply.filename === "string") item.filename = reply.filename;
     if (reply.staffId) item.staffId = reply.staffId;
     if (reply.staffName) item.staffName = reply.staffName;
+    if (reply.originalEnglish) item.originalEnglish = reply.originalEnglish;
     items.push(item);
   }
   return items;
+}
+
+function parseTranslationLine(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch (err) {
+    return null;
+  }
+  const obj = asObject(record);
+  if (!obj) return null;
+  const phone = phoneDigits(obj.phone);
+  const id = clip(obj.id, 200);
+  const english = clip(obj.english, 4096);
+  const original = clip(obj.original, 4096);
+  if (!phone || !id || !english) return null;
+  return { phone, id, english, original };
 }
 
 function parseReplyLine(line) {
@@ -2519,6 +2815,8 @@ function parseReplyLine(line) {
   const staffName = clip(obj.staffName, 40);
   if (/^(owner|staff[1-4]|bot)$/.test(staffId)) result.staffId = staffId;
   if (staffName) result.staffName = staffName;
+  const originalEnglish = clip(obj.originalEnglish, MAX_OUTBOUND);
+  if (originalEnglish) result.originalEnglish = originalEnglish;
   if (obj.type === "image") {
     const key = typeof obj.mediaKey === "string" ? obj.mediaKey : "";
     if (/^[a-f0-9]{32}$/.test(key)) {
@@ -2567,6 +2865,8 @@ function applyChatState(chat, phone, state, staff) {
   chat.assigneeName = found ? found.name : "";
   chat.labels = labels;
   chat.unread = normalizeUnread(record.unread);
+  chat.customerLang = bot.normalizeLang(record.customerLang);
+  chat.replyLang = record.replyLang === "ar" || record.replyLang === "en" ? record.replyLang : chat.customerLang;
   if (Array.isArray(record.notes)) {
     for (const note of record.notes) {
       const noteObj = asObject(note);
@@ -2642,7 +2942,7 @@ function messageItem(msg, receivedAt, seen) {
   }
   const type = safeType(obj.type);
   const text = clip(messageText(obj), 2000) || "Message";
-  const item = { phone, text, type, t: messageTime(obj, receivedAt) };
+  const item = { phone, id, text, type, t: messageTime(obj, receivedAt) };
   if (type === "image") {
     const image = asObject(obj.image);
     const mediaId = clip(image && image.id, 200);
@@ -2980,6 +3280,8 @@ function publicMessage(item, mediaDir) {
   if (item.link) out.link = true;
   if (item.staffId) out.staffId = item.staffId;
   if (item.staffName) out.staffName = item.staffName;
+  if (typeof item.translation === "string" && item.translation) out.translation = item.translation;
+  if (typeof item.originalEnglish === "string" && item.originalEnglish) out.originalEnglish = item.originalEnglish;
   if (item.type === "image") {
     const caption = typeof item.caption === "string" ? item.caption : captionFromImageText(item.text);
     const image = { caption };
