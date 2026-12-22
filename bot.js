@@ -9,8 +9,20 @@ const WEBSITE_URL = "https://graftonflowersqatar.com/";
 const INSTAGRAM_URL = "https://www.instagram.com/graftonflowers_qatar/";
 const WEBSITE_LINE = "Would you like to visit " + WEBSITE_URL + " to check the flowers available for delivery today.";
 const WEBSITE_HELP = "If you have trouble purchasing online, then please contact me again with the order image and I will process your order on WhatsApp.";
-const ARABIC_LINE = "Unfortunately, Arabic customer service is currently unavailable at the moment.";
 const PAYMENT_SOON = "Okay, now that we have all the details with us, I'm just going to send you a payment link over for you to make the payment, and then we can process the order. Please note that the payment link will be active for 15 minutes. Once the payment is done, the order can be confirmed and preparation of the arrangement can start.";
+const SHADOW_NIGHT_TEXT = "Thank you for contacting us. We are closed at the moment. You can place your order on www.graftonflowersqatar.com for delivery tomorrow between 10 AM and 9 PM. Thank you.";
+const AR_EN_PROMPT = [
+  "Translate this Grafton Flowers WhatsApp customer message from Arabic into clear English.",
+  "Keep names, numbers, QAR prices, URLs, product names, and order details exactly.",
+  "If the message is a gift card note, translate the meaning and keep any names.",
+  "Return JSON only: {\"translation\":\"...\"}."
+].join(" ");
+const EN_QA_PROMPT = [
+  "Translate this Grafton Flowers WhatsApp reply from English into natural, warm, polite Qatari/Gulf Arabic.",
+  "Use everyday polite Qatari customer-service tone, not stiff textbook Modern Standard Arabic.",
+  "Preserve exact product names, QAR prices, URLs, payment links, order numbers, and phone numbers.",
+  "Return JSON only: {\"translation\":\"...\"}."
+].join(" ");
 const NUDGE_DELAY_MS = 60 * 60 * 1000;
 const NUDGE_TEXT = "Hi, it's just been some time. Have you had a chance to look at the website and decide what you like?";
 const SENDS_ARRANGEMENT_PHOTOS = false;
@@ -190,6 +202,133 @@ function blockReason(text) {
 
 function hasArabic(text) {
   return /[\u0600-\u06FF]/.test(String(text || ""));
+}
+
+function arabicLetterCount(text) {
+  const matches = String(text || "").match(/[\u0600-\u06FF]/g);
+  return matches ? matches.length : 0;
+}
+
+function latinLetterCount(text) {
+  const matches = String(text || "").match(/[A-Za-z]/g);
+  return matches ? matches.length : 0;
+}
+
+function stripArabicMarks(text) {
+  return String(text || "").replace(/[\u064B-\u065F\u0670]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function isArabicGreeting(text) {
+  const value = stripArabicMarks(text);
+  if (!value || value.length > 80) return false;
+  return /^(?:السلام عليكم(?: ورحمة الله(?: وبركاته)?)?|وعليكم السلام|مرحبا|مرحباً|هلا(?: والله)?|اهلين|أهلين|اهلا|أهلا|اهلا وسهلا|أهلاً وسهلاً|صباح الخير|مساء الخير|صباح النور|مساء النور|هاي|هلو)(?:$|[!.؟?،,\s])/.test(value);
+}
+
+function askedForGiftCard(text) {
+  const value = String(text || "");
+  return /gift card/i.test(value) || /بطاقة/.test(value);
+}
+
+function giftCardTurn(stage, lastShopText) {
+  return stage === "gift-ask" || stage === "gift-text" || askedForGiftCard(lastShopText);
+}
+
+function arabicConversation(text) {
+  if (isArabicGreeting(text)) return true;
+  const arabic = arabicLetterCount(text);
+  const latin = latinLetterCount(text);
+  if (arabic < 8) return false;
+  return arabic >= latin;
+}
+
+function normalizeLang(value) {
+  return value === "ar" ? "ar" : "en";
+}
+
+function nextCustomerLang(input) {
+  const current = normalizeLang(input && input.currentLang);
+  const text = input && typeof input.text === "string" ? input.text : "";
+  if (!hasArabic(text)) return current;
+  if (current === "ar") return "ar";
+  const prior = input && input.priorCustomerMessages === true;
+  const stage = input && typeof input.stage === "string" ? input.stage : "";
+  const lastShop = input && typeof input.lastShopText === "string" ? input.lastShopText : "";
+  if (giftCardTurn(stage, lastShop)) return "en";
+  if (!prior) return "ar";
+  if (arabicConversation(text)) return "ar";
+  return "en";
+}
+
+function englishStandIn(text) {
+  const value = String(text || "").trim();
+  if (!hasArabic(value)) return value;
+  const plain = stripArabicMarks(value);
+  if (isArabicGreeting(plain)) return "Hello";
+  if (/^(?:نعم|اي|أي|ايوه|أيوه|ايه|أيه|تمام|اوكي|أوكي|حسنا|حسناً|طيب)[.!؟?\s]*$/.test(plain)) return "yes";
+  if (/^(?:لا|لأ|لاء)[.!؟?\s]*$/.test(plain)) return "no";
+  if (/(?:لا أحتاج|ما أحتاج|بدون|ما أبي|ما ابي).{0,24}بطاقة|لا بطاقة/.test(plain)) return "No need gift card";
+  if (/(?:أبي|ابي|أبغى|ابغى|أريد|اريد).{0,24}(?:أطلب|اطلب|ورد|زهور)/.test(plain)) return "I want to order flowers";
+  if (/(?:بكم|كم السعر|كم سعر)/.test(plain)) return "How much";
+  if (/(?:وش عندكم|شو عندكم|ماذا لديكم|ايش عندكم|إيش عندكم)/.test(plain)) return "What do you have";
+  return value;
+}
+
+function shouldTranslateOutgoing(replyLang, text, link) {
+  if (link === true) return false;
+  if (normalizeLang(replyLang) !== "ar") return false;
+  const value = String(text || "");
+  if (!value) return false;
+  if (hasArabic(value)) return false;
+  return /[A-Za-z]/.test(value);
+}
+
+function buildTranslateRequest(input) {
+  const direction = input && input.direction === "en-ar" ? "en-ar" : "ar-en";
+  const text = clipText(input && input.text, 4096);
+  return {
+    model: validModel(input && input.model),
+    response_format: { type: "json_object" },
+    messages: [
+      { role: "system", content: direction === "en-ar" ? EN_QA_PROMPT : AR_EN_PROMPT },
+      { role: "user", content: text }
+    ]
+  };
+}
+
+function parseTranslation(raw) {
+  const parsed = parseModelContent(raw);
+  if (!parsed) return "";
+  return clipText(typeof parsed.translation === "string" ? parsed.translation : "", 4096);
+}
+
+function translationKeepsFacts(source, translated) {
+  const out = String(translated || "");
+  if (!out) return false;
+  const src = String(source || "");
+  for (const url of urlsIn(src)) {
+    const clean = url.replace(/[.,;:]+$/, "");
+    if (out.indexOf(clean) === -1) return false;
+  }
+  const prices = src.match(/QAR\s*\d+/gi) || [];
+  for (const price of prices) {
+    const amount = price.replace(/[^\d]/g, "");
+    if (amount && !new RegExp("QAR\\s*" + amount, "i").test(out) && out.indexOf(amount) === -1) return false;
+  }
+  const phones = src.match(/\+?\d[\d\s-]{6,20}\d/g) || [];
+  for (const phone of phones) {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length >= 8 && out.replace(/\D/g, "").indexOf(digits) === -1) return false;
+  }
+  return true;
+}
+
+function validTranslation(source, translated, direction) {
+  const text = clipText(translated, 4096);
+  if (!text) return false;
+  if (!translationKeepsFacts(source, text)) return false;
+  if (direction === "en-ar" && /[A-Za-z]/.test(String(source || "")) && !hasArabic(text)) return false;
+  if (containsPaymentLink(text) && !containsPaymentLink(source)) return false;
+  return true;
 }
 
 function windowOpen(messageTime, now) {
@@ -384,7 +523,6 @@ function formatProduct(product) {
 function withTone(body, input) {
   const lines = [];
   if (input && input.firstReply) lines.push(greetingFor(input.now || new Date()));
-  if (input && input.arabic) lines.push(ARABIC_LINE);
   lines.push(body);
   return lines.join("\n");
 }
@@ -750,8 +888,7 @@ function resolveTurn(input) {
   const text = typeof input.text === "string" ? input.text : "";
   const tone = {
     firstReply: input.firstReply === true,
-    now: input.now || new Date(),
-    arabic: input.arabic === true || hasArabic(text)
+    now: input.now || new Date()
   };
   const order = normalizeOrder(input.order);
   order._window = closedWindowKey(tone.now);
@@ -1294,6 +1431,20 @@ module.exports = {
   handoverReason,
   blockReason,
   hasArabic,
+  arabicLetterCount,
+  isArabicGreeting,
+  askedForGiftCard,
+  giftCardTurn,
+  arabicConversation,
+  normalizeLang,
+  nextCustomerLang,
+  englishStandIn,
+  shouldTranslateOutgoing,
+  buildTranslateRequest,
+  parseTranslation,
+  translationKeepsFacts,
+  validTranslation,
+  SHADOW_NIGHT_TEXT,
   windowOpen,
   greetingFor,
   afterClose,

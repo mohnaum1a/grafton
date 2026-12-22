@@ -236,9 +236,9 @@ test("a general order request does not say the arrangement is unavailable", () =
   assert.match(namedMiss.text, /unavailable at the moment/);
 });
 
-test("arabic greeting stays in English and a bare model url is not copied through", () => {
+test("arabic greeting is answered without an unavailable fallback and a bare model url is not copied through", () => {
   const arabic = turn({ text: "السلام عليكم" });
-  assert.match(arabic.text, /Unfortunately, Arabic customer service is currently unavailable at the moment/);
+  assert.doesNotMatch(arabic.text, /Arabic customer service is currently unavailable/);
   assert.match(arabic.text, /How can I help you\?/);
   assert.equal(bot.containsPaymentLink(arabic.text), false);
 
@@ -648,4 +648,80 @@ test("a nudge is sent once after an hour in bot mode and not while waiting for p
   assert.equal(bot.shouldNudge(Object.assign({}, quiet, { mode: "human" }), start + bot.NUDGE_DELAY_MS, bot.NUDGE_DELAY_MS), false);
   assert.equal(bot.shouldNudge(Object.assign({}, quiet, { waitingPayment: true }), start + bot.NUDGE_DELAY_MS, bot.NUDGE_DELAY_MS), false);
   assert.equal(bot.shouldNudge(quiet, start + 25 * 60 * 60 * 1000, bot.NUDGE_DELAY_MS), false);
+});
+
+test("language detection keeps an English chat in English when an Arabic gift card arrives", () => {
+  assert.equal(bot.hasArabic("Hello"), false);
+  assert.equal(bot.hasArabic("السلام عليكم"), true);
+  assert.equal(bot.isArabicGreeting("السلام عليكم"), true);
+  assert.equal(bot.nextCustomerLang({ currentLang: "en", text: "Hello", priorCustomerMessages: false }), "en");
+  assert.equal(bot.nextCustomerLang({ currentLang: "en", text: "السلام عليكم", priorCustomerMessages: false }), "ar");
+  assert.equal(bot.nextCustomerLang({
+    currentLang: "en",
+    text: "كل عام وأنت بخير يا أمي",
+    stage: "gift-ask",
+    lastShopText: "Would you like to have a gift card message sent across?",
+    priorCustomerMessages: true
+  }), "en");
+  assert.equal(bot.nextCustomerLang({
+    currentLang: "en",
+    text: "كل عام وأنت بخير يا أمي",
+    lastShopText: "Kindly type the gift card message.",
+    priorCustomerMessages: true
+  }), "en");
+  assert.equal(bot.nextCustomerLang({
+    currentLang: "en",
+    text: "أبي أطلب ورد اليوم لو سمحت",
+    priorCustomerMessages: true
+  }), "ar");
+  assert.equal(bot.englishStandIn("السلام عليكم"), "Hello");
+  assert.equal(bot.shouldTranslateOutgoing("ar", "The roses are ready.", false), true);
+  assert.equal(bot.shouldTranslateOutgoing("en", "The roses are ready.", false), false);
+  assert.equal(bot.shouldTranslateOutgoing("ar", "الورد جاهز", false), false);
+  assert.equal(bot.shouldTranslateOutgoing("ar", "https://pay.example.com/order/staff", true), false);
+});
+
+test("translation requests keep Qatari tone instructions and preserved facts", () => {
+  const toEnglish = bot.buildTranslateRequest({
+    model: "",
+    direction: "ar-en",
+    text: "كل عام وأنت بخير يا أمي"
+  });
+  assert.equal(toEnglish.model, "gpt-6.1-terra");
+  assert.match(JSON.stringify(toEnglish), /clear English/);
+  const toArabic = bot.buildTranslateRequest({
+    model: "",
+    direction: "en-ar",
+    text: "Pastel is QAR 460. https://graftonflowersqatar.com/"
+  });
+  assert.match(JSON.stringify(toArabic), /Qatari\/Gulf Arabic/);
+  assert.match(JSON.stringify(toArabic), /not stiff textbook Modern Standard Arabic/);
+  assert.equal(bot.parseTranslation("{\"translation\":\"Happy birthday Mum\"}"), "Happy birthday Mum");
+  assert.equal(bot.validTranslation(
+    "Pastel is QAR 460. https://graftonflowersqatar.com/",
+    "Pastel بـ QAR 460. https://graftonflowersqatar.com/",
+    "en-ar"
+  ), true);
+  assert.equal(bot.validTranslation(
+    "Pastel is QAR 460. https://graftonflowersqatar.com/",
+    "Pastel is available.",
+    "en-ar"
+  ), false);
+});
+
+test("an English gift card step still accepts an Arabic note after translation", () => {
+  const asked = turn({
+    text: "I would like the Pastel",
+    firstReply: false,
+    order: { productName: "Pastel", priceQar: 460, giftCard: null, stage: "quoted" }
+  });
+  assert.match(asked.text, /gift card/i);
+  const card = turn({
+    text: "Happy birthday Mum",
+    firstReply: false,
+    order: asked.order
+  });
+  assert.equal(card.order.giftCard, "Happy birthday Mum");
+  assert.doesNotMatch(card.text, /Arabic customer service is currently unavailable/);
+  assert.match(card.text, /recipient's mobile number|gift card|time/i);
 });

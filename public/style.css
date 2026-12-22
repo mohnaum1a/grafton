@@ -49,6 +49,13 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .seg button{border:0;background:#fff;padding:7px 16px;cursor:pointer;font-weight:600;color:#52606d}
 .seg button.on.bot{background:#0b5cad;color:#fff}
 .seg button.on.human{background:#1b7a3a;color:#fff}
+.seg button.on.lang{background:#7a1f3d;color:#fff}
+.msg .translated{font-weight:600}
+.msg .original{margin-top:6px;font-size:12px;color:#52606d;white-space:pre-wrap}
+.msg .sent-text{white-space:pre-wrap}
+.lang-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px}
+.lang-label{font-size:12px;font-weight:700;color:#52606d}
+.translate-hint{font-size:12px;color:#7a1f3d;font-weight:600;margin:0 0 8px}
 .alert{background:#fff1d6;border-bottom:1px solid #f0d49b;color:#7a4a00;padding:9px 20px;display:flex;gap:10px;align-items:center;font-weight:600}
 .alert.info{background:#e3f6e8;border-color:#bfe5c9;color:#1b5e32;font-weight:500}
 .msgs{flex:1;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:8px;background:#ece7de}

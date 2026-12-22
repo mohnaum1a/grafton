@@ -701,6 +701,8 @@ test("the inbox page shows a WhatsApp reply composer and the unconfigured messag
     assert.match(js, /\/api\/reply/);
     assert.match(js, /Send manual payment link/);
     assert.match(js, /Send payment link/);
+    assert.match(js, /Qatari Arabic/);
+    assert.match(js, /This reply will be translated to Qatari Arabic on Send/);
     assert.match(js, /source === "whatsapp"/);
     assert.doesNotMatch(js, /does not send a reply/);
     assert.doesNotMatch(js, /6663 5344|66635344/);
@@ -4573,5 +4575,333 @@ test("videos stay in the chat for shadow mode and still mark the chat unread", a
     assert.equal(shadowVideo.video.caption, "Look");
     assert.match(shadowVideo.video.url, /\.mp4$/);
     assert.deepEqual((await req(port, "GET", shadowVideo.video.url, null, staff)).body, TINY_MP4);
+  });
+});
+
+function openaiContent(info) {
+  const messages = info && info.payload && Array.isArray(info.payload.messages) ? info.payload.messages : [];
+  return {
+    system: messages[0] && typeof messages[0].content === "string" ? messages[0].content : "",
+    user: messages[1] && typeof messages[1].content === "string" ? messages[1].content : ""
+  };
+}
+
+function translationAwareOpenAI(info, next) {
+  const parts = openaiContent(info);
+  if (/customer message from Arabic/.test(parts.system)) {
+    const mapped = {
+      "السلام عليكم": "Hello",
+      "كل عام وأنت بخير يا أمي": "Happy birthday Mum",
+      "أبي أطلب ورد اليوم": "I want to order flowers today"
+    };
+    return modelBody(JSON.stringify({ translation: mapped[parts.user] || ("Translated: " + parts.user) }));
+  }
+  if (/Qatari\/Gulf Arabic/.test(parts.system)) {
+    return modelBody(JSON.stringify({ translation: "حاضر. " + parts.user }));
+  }
+  if (typeof next === "function") return next(info);
+  return modelBody(JSON.stringify({ messages: ["Hello, good afternoon.", "How can I help you?"] }));
+}
+
+test("incoming Arabic is translated for agents and the original text is kept", async () => {
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.AR"),
+    openaiRequest: (info) => translationAwareOpenAI(info)
+  }, async (port, dir) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.AR1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    assert.equal(posted.status, 200);
+    assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
+    const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8");
+    assert.match(events, /السلام عليكم/);
+    const translations = fs.readFileSync(path.join(dir, "translations.jsonl"), "utf8");
+    assert.match(translations, /"english":"Hello"/);
+    assert.match(translations, /السلام عليكم/);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const customer = chat.messages.find((item) => item.from === "customer");
+    assert.equal(customer.text, "السلام عليكم");
+    assert.equal(customer.translation, "Hello");
+    assert.equal(chat.customerLang, "ar");
+    assert.equal(chat.replyLang, "ar");
+    assert.equal(JSON.stringify(listed).includes("test-openai-key"), false);
+  });
+});
+
+test("incoming Arabic still stores and shows the original when OpenAI is unavailable", async () => {
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.ARDOWN"),
+    openaiRequest: () => {
+      throw new Error("openai should not be called");
+    }
+  }, async (port, dir) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.ARDOWN", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    assert.equal(posted.status, 200);
+    assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
+    assert.equal(fs.existsSync(path.join(dir, "translations.jsonl")), false);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const customer = listed.chats[0].messages.find((item) => item.from === "customer");
+    assert.equal(customer.text, "السلام عليكم");
+    assert.equal(customer.translation, undefined);
+    assert.equal(listed.chats[0].customerLang, "ar");
+  });
+});
+
+test("an English reply is translated to Qatari Arabic on Send and both texts stay in the inbox", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.OUT");
+    },
+    openaiRequest: (info) => translationAwareOpenAI(info)
+  }, async (port, dir) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.AR2", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const human = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    assert.equal(human.status, 200);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready. Pastel is QAR 460."
+    }), auth);
+    assert.equal(sent.status, 200);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    assert.equal(outbound[outbound.length - 1], "حاضر. The roses are ready. Pastel is QAR 460.");
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
+    assert.equal(agent.text, "حاضر. The roses are ready. Pastel is QAR 460.");
+    assert.equal(agent.originalEnglish, "The roses are ready. Pastel is QAR 460.");
+    const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
+    assert.match(stored, /"originalEnglish":"The roses are ready. Pastel is QAR 460."/);
+    const pay = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "https://pay.example.com/order/staff",
+      link: true
+    }), auth);
+    assert.equal(pay.status, 200);
+    assert.equal(seen[seen.length - 1].text.body, "https://pay.example.com/order/staff");
+  });
+});
+
+test("the reply language toggle can keep an English send as typed", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.TOGGLE");
+    },
+    openaiRequest: (info) => translationAwareOpenAI(info)
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.AR3", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const toggled = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", replyLang: "en" }), auth);
+    assert.equal(toggled.status, 200);
+    assert.equal(JSON.parse(toggled.body.toString("utf8")).replyLang, "en");
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "We can help with that."
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(seen[seen.length - 1].text.body, "We can help with that.");
+    const arabicTyped = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", replyLang: "ar" }), auth);
+    assert.equal(arabicTyped.status, 200);
+    const asTyped = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "الورد جاهز"
+    }), auth);
+    assert.equal(asTyped.status, 200);
+    assert.equal(seen[seen.length - 1].text.body, "الورد جاهز");
+  });
+});
+
+test("outgoing translation failure does not send the English reply", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.FAIL");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /staff reply/.test(parts.user)) {
+        return { status: 500, body: { error: "nope" } };
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.AR4", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const before = seen.filter((item) => item && item.text && item.text.body).length;
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "This is a staff reply."
+    }), auth);
+    assert.equal(sent.status, 502);
+    assert.equal(JSON.parse(sent.body.toString("utf8")).error, "translation_failed");
+    assert.equal(seen.filter((item) => item && item.text && item.text.body).length, before);
+  });
+});
+
+test("an Arabic gift card in an English chat stays English and the bot replies in that language", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.CARD");
+    },
+    openaiRequest: (info) => translationAwareOpenAI(info, () => modelBody(JSON.stringify({
+      action: "reply",
+      available: true,
+      productName: "Pastel"
+    })))
+  }, async (port, dir) => {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.EN1", {
+      type: "text",
+      text: { body: "Hello" }
+    }));
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.EN2", {
+      type: "text",
+      text: { body: "I would like the Pastel" }
+    }));
+    const asked = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(asked.chats[0].customerLang, "en");
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARDAR", {
+      type: "text",
+      text: { body: "كل عام وأنت بخير يا أمي" }
+    }));
+    assert.equal(posted.status, 200);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats[0];
+    assert.equal(chat.customerLang, "en");
+    assert.equal(chat.replyLang, "en");
+    const card = chat.messages.find((item) => item.text === "كل عام وأنت بخير يا أمي");
+    assert.equal(card.translation, "Happy birthday Mum");
+    const botTexts = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body).join("\n");
+    assert.doesNotMatch(botTexts, /Arabic customer service is currently unavailable/);
+    assert.doesNotMatch(botTexts, /حاضر\./);
+    assert.match(botTexts, /recipient|mobile|time|gift card|noted|delivery/i);
+    const state = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(state.chats["97455551212"].order.giftCard, "كل عام وأنت بخير يا أمي");
+  });
+});
+
+test("the bot replies in Qatari Arabic for an Arabic conversation and shadow suggestions stay hidden", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    staff: staffOptions(),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.BOTAR");
+    },
+    openaiRequest: (info) => translationAwareOpenAI(info)
+  }, async (port, dir) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.BOTAR", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }, now));
+    assert.equal(posted.status, 200);
+    const botTexts = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    assert.ok(botTexts.length >= 1);
+    assert.ok(botTexts.every((text) => /[\u0600-\u06FF]/.test(text)));
+    assert.equal(botTexts.some((text) => /Arabic customer service is currently unavailable/.test(text)), false);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const botMessages = listed.chats[0].messages.filter((item) => item.staffId === "bot");
+    assert.ok(botMessages.length >= 1);
+    assert.ok(botMessages.every((item) => item.originalEnglish));
+    assert.ok(botMessages.every((item) => /[\u0600-\u06FF]/.test(item.text)));
+
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    const shadowSeen = seen.length;
+    await req(port, "POST", "/webhook", recentPayload("97455551313", "wamid.SHADOWAR", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }, now));
+    assert.equal(seen.length, shadowSeen);
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551313");
+    assert.equal(shadowChat.suggestions, undefined);
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    const ownerChat = ownerView.chats.find((item) => item.id === "wa:97455551313");
+    assert.ok(ownerChat.suggestions[0].messages.every((text) => /[\u0600-\u06FF]/.test(text)));
+    const replied = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551313",
+      text: "We can help with that."
+    }), staff);
+    assert.equal(replied.status, 200);
+    assert.equal(seen[seen.length - 1].text.body, "حاضر. We can help with that.");
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551313"].customerLang, "ar");
   });
 });
