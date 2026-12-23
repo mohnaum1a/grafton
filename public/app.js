@@ -105,6 +105,20 @@
   function safeMapsUrl(url) {
     return typeof url === "string" && /^https:\/\/www\.google\.com\/maps\?q=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(url) ? url : "";
   }
+  function osmEmbedUrl(latitude, longitude) {
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
+    const pad = 0.01;
+    const minLat = Math.max(-90, latitude - pad);
+    const maxLat = Math.min(90, latitude + pad);
+    const minLng = Math.max(-180, longitude - pad);
+    const maxLng = Math.min(180, longitude + pad);
+    return "https://www.openstreetmap.org/export/embed.html?bbox=" +
+      minLng + "," + minLat + "," + maxLng + "," + maxLat +
+      "&layer=mapnik&marker=" + latitude + "," + longitude;
+  }
+  function safeOsmEmbedUrl(url) {
+    return typeof url === "string" && /^https:\/\/www\.openstreetmap\.org\/export\/embed\.html\?bbox=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?&layer=mapnik&marker=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(url) ? url : "";
+  }
   function locationPreview(m) {
     const loc = locationFields(m);
     if (loc.name) return "📍 " + loc.name;
@@ -118,6 +132,8 @@
     if (loc.name) html += '<div class="location-name">' + esc(loc.name) + "</div>";
     if (loc.address) html += '<div class="location-address">' + esc(loc.address) + "</div>";
     if (loc.hasCoords) html += '<div class="location-coords">' + esc(String(loc.latitude) + ", " + String(loc.longitude)) + "</div>";
+    const embed = loc.hasCoords ? safeOsmEmbedUrl(osmEmbedUrl(loc.latitude, loc.longitude)) : "";
+    if (embed) html += '<iframe class="location-map" title="Map preview" src="' + esc(embed) + '" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>';
     if (loc.mapsUrl) html += '<a class="location-maps" href="' + esc(loc.mapsUrl) + '" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>';
     if (!loc.name && !loc.address && !loc.hasCoords) html += '<div class="location-missing">' + esc((m && m.text) || "Location") + "</div>";
     return html + "</div>";
@@ -368,12 +384,32 @@
       if (!sendingConfigured) html += '<div class="locked">Sending is not configured.</div>';
       html += composerHtml({ enabled: sendingConfigured, replyError: true, attach: true, langToggle: true, replyLang: c.replyLang === "ar" ? "ar" : "en" });
     }
+    const keptMaps = takeLocationMaps();
     el.innerHTML = html;
+    restoreLocationMaps(keptMaps);
     paintPhotoPreview();
     paintPdfPreview();
     paintVideoPreview();
     const ms = $("msgs");
     ms.scrollTop = ms.scrollHeight;
+  }
+
+  function takeLocationMaps() {
+    const kept = new Map();
+    document.querySelectorAll("#thread iframe.location-map").forEach((frame) => {
+      const src = frame.getAttribute("src") || "";
+      if (safeOsmEmbedUrl(src) && !kept.has(src)) kept.set(src, frame);
+    });
+    return kept;
+  }
+
+  function restoreLocationMaps(kept) {
+    if (!kept || !kept.size) return;
+    document.querySelectorAll("#thread iframe.location-map").forEach((frame) => {
+      const src = frame.getAttribute("src") || "";
+      const prev = kept.get(src);
+      if (prev && prev !== frame) frame.replaceWith(prev);
+    });
   }
 
   function renderThread() {
@@ -1019,7 +1055,7 @@
     if (clip && !clip.paused && !clip.ended) return true;
     const el = document.activeElement;
     if (!el || !el.closest || !el.closest("#thread")) return false;
-    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.tagName === "AUDIO" || el.tagName === "VIDEO";
+    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.tagName === "AUDIO" || el.tagName === "VIDEO" || el.tagName === "IFRAME";
   }
 
   async function refreshReceived(force) {

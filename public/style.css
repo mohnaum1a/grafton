@@ -95,6 +95,7 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg .location-name{font-weight:700}
 .msg .location-address,.msg .location-coords{color:#52606d}
 .msg .location-maps{font-weight:600}
+.msg iframe.location-map{display:block;width:100%;height:160px;margin:4px 0;border:0;border-radius:8px;background:#e8e4dc}
 .video-preview{display:flex;gap:10px;align-items:center;margin-bottom:8px;padding:8px;border:1px solid #e3ded5;border-radius:10px;background:#faf8f4;max-width:320px}
 .video-preview[hidden]{display:none}
 .video-preview-player{width:120px;max-height:80px;border-radius:8px;background:#111}

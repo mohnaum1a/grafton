@@ -5132,7 +5132,12 @@ test("incoming WhatsApp locations are stored with coordinates and a Google Maps 
     assert.match(js, /Open in Google Maps/);
     assert.match(js, /google\.com\/maps\?q=/);
     assert.match(js, /location-coords/);
+    assert.match(js, /openstreetmap\.org\/export\/embed\.html/);
+    assert.match(js, /iframe class="location-map"/);
+    assert.match(js, /marker=/);
+    assert.doesNotMatch(js, /maps\.googleapis\.com|api[_-]?key/i);
     assert.match(css, /\.location-card/);
+    assert.match(css, /iframe\.location-map/);
   });
 });
 
