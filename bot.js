@@ -1091,7 +1091,7 @@ function resolveTurn(input) {
   const catalog = Array.isArray(input.catalog) ? input.catalog : [];
   const reason = blockReason(text);
   if (reason) return handoverDecision(order, reason);
-  if (input.type === "reaction" || input.type === "system") {
+  if (input.type === "reaction" || input.type === "system" || input.type === "location" || input.type === "live_location") {
     return { needsModel: false, action: "ignore", order, text: "", mode: "bot", label: "", note: "", reason: "" };
   }
   if (input.type === "audio" || text === "Voice message") {
@@ -1231,9 +1231,6 @@ function resolveTurn(input) {
   if (isGreetingOnly(text) && !input.hasImage) {
     order.stage = "greeted";
     return sendDecision(order, withTone(openingBody(tone.now), tone));
-  }
-  if (input.type === "location" || /^Location\b/.test(text)) {
-    return sendDecision(order, withTone("Yes, we can deliver to this location.\n" + WEBSITE_LINE, tone));
   }
   if (input.model === undefined) {
     delete order._window;

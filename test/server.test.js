@@ -285,15 +285,18 @@ test("inbox shows received WhatsApp messages and hides webhook internals", async
     assert.deepEqual(chat.messages.map((m) => m.text), [
       "Do you have red roses?\n<script>alert(1)</script>",
       "Image: Bouquet photo",
-      "Location: West Bay"
+      "Location: West Bay · 12.345678, 98.765432"
     ]);
+    const shared = chat.messages.find((m) => m.type === "location");
+    assert.equal(shared.location.name, "West Bay");
+    assert.equal(shared.location.latitude, 12.345678);
+    assert.equal(shared.location.longitude, 98.765432);
+    assert.equal(shared.location.mapsUrl, "https://www.google.com/maps?q=12.345678,98.765432");
     const raw = listed.body.toString("utf8");
     assert.equal(raw.includes("PHONE_NUMBER_ID_999"), false);
     assert.equal(raw.includes("MEDIA_ID_SECRET"), false);
     assert.equal(raw.includes("wamid."), false);
-    assert.equal(raw.includes("12.345678"), false);
     assert.equal(raw.includes("expected-token"), false);
-    assert.equal(raw.includes("98.765432"), false);
 
     const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8");
     assert.match(events, /wamid\.ONE/);
@@ -5051,3 +5054,231 @@ test("shadow export keeps suggestions for back-to-back customer messages and Ara
 function botHasPaymentLink(text) {
   return /pay\.example|checkout\?order_id=|66635344/.test(String(text || ""));
 }
+
+function locationWebhook(phone, id, location, atMs) {
+  return recentPayload(phone, id, { type: "location", location }, atMs);
+}
+
+test("incoming WhatsApp locations are stored with coordinates and a Google Maps link", async () => {
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.BOT")
+  }, async (port, dir) => {
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const posted = await req(port, "POST", "/webhook", locationWebhook("97455551212", "wamid.PIN", {
+      latitude: 12.345678,
+      longitude: 98.765432,
+      name: "West Bay <script>",
+      address: "Tower 1, Doha"
+    }, now));
+    assert.equal(posted.status, 200);
+    assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
+
+    const hidden = await req(port, "GET", "/api/messages");
+    assert.equal(hidden.status, 401);
+    assert.equal(hidden.body.toString("utf8").includes("12.345678"), false);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(chat.unread, 1);
+    const pin = chat.messages.find((item) => item.type === "location");
+    assert.equal(pin.from, "customer");
+    assert.equal(pin.location.name, "West Bay <script>");
+    assert.equal(pin.location.address, "Tower 1, Doha");
+    assert.equal(pin.location.latitude, 12.345678);
+    assert.equal(pin.location.longitude, 98.765432);
+    assert.equal(pin.location.mapsUrl, "https://www.google.com/maps?q=12.345678,98.765432");
+    assert.match(pin.text, /West Bay/);
+    assert.match(pin.text, /12\.345678/);
+    assert.equal(JSON.stringify(listed).includes("wamid."), false);
+    assert.equal(JSON.stringify(listed).includes("unit-test-token"), false);
+
+    await req(port, "POST", "/webhook", locationWebhook("97455551212", "wamid.BARE", {
+      latitude: "12.300001",
+      longitude: "98.700002"
+    }, now + 1000));
+    const more = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const bare = more.chats[0].messages.find((item) => item.location && item.location.latitude === 12.300001);
+    assert.equal(bare.location.longitude, 98.700002);
+    assert.equal(bare.location.name, undefined);
+    assert.equal(bare.location.mapsUrl, "https://www.google.com/maps?q=12.300001,98.700002");
+    assert.equal(more.chats[0].unread, 2);
+
+    await req(port, "POST", "/webhook", locationWebhook("97455551313", "wamid.BADPIN", {
+      latitude: 120,
+      longitude: 98.7,
+      name: "Nowhere"
+    }, now));
+    const broken = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const invalid = broken.chats.find((item) => item.id === "wa:97455551313").messages[0];
+    assert.equal(invalid.type, "location");
+    assert.equal(invalid.location.name, "Nowhere");
+    assert.equal(invalid.location.latitude, undefined);
+    assert.equal(invalid.location.mapsUrl, undefined);
+
+    const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8");
+    assert.match(events, /12\.345678/);
+    assert.match(events, /98\.765432/);
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /Open in Google Maps/);
+    assert.match(js, /google\.com\/maps\?q=/);
+    assert.match(js, /location-coords/);
+    assert.match(js, /openstreetmap\.org\/export\/embed\.html/);
+    assert.match(js, /iframe class="location-map"/);
+    assert.match(js, /marker=/);
+    assert.doesNotMatch(js, /maps\.googleapis\.com|api[_-]?key/i);
+    assert.match(css, /\.location-card/);
+    assert.match(css, /iframe\.location-map/);
+  });
+});
+
+test("locations already saved in events.jsonl are shown with their coordinates", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-loc-"));
+  const payload = {
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{
+        value: {
+          contacts: [{ profile: { name: "Noura" }, wa_id: "97455551212" }],
+          messages: [{
+            from: "97455551212",
+            id: "wamid.OLDLOC",
+            timestamp: "1710000120",
+            type: "location",
+            location: { latitude: 12.111111, longitude: 98.222222, name: "Old Pin", address: "Saved Street" }
+          }]
+        }
+      }]
+    }]
+  };
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: "2026-12-16T09:00:00.000Z",
+    body: JSON.stringify(payload)
+  }) + "\n");
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    allowGraphNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false
+  });
+  const port = await listen(server);
+  try {
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const pin = listed.chats[0].messages.find((item) => item.type === "location");
+    assert.equal(pin.location.name, "Old Pin");
+    assert.equal(pin.location.address, "Saved Street");
+    assert.equal(pin.location.latitude, 12.111111);
+    assert.equal(pin.location.longitude, 98.222222);
+    assert.equal(pin.location.mapsUrl, "https://www.google.com/maps?q=12.111111,98.222222");
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a shared location is not translated and does not start a bot sales reply", async () => {
+  const seen = [];
+  const asked = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.LOC");
+    },
+    openaiRequest: (info) => {
+      asked.push(JSON.stringify(info.payload));
+      return translationAwareOpenAI(info);
+    }
+  }, async (port, dir) => {
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    await req(port, "POST", "/webhook", locationWebhook("97455551212", "wamid.ARLOC", {
+      latitude: 12.345678,
+      longitude: 98.765432,
+      name: "الخليج الغربي",
+      address: "الدوحة"
+    }, now));
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const pin = chat.messages.find((item) => item.type === "location");
+    assert.equal(pin.location.name, "الخليج الغربي");
+    assert.equal(pin.location.address, "الدوحة");
+    assert.equal(pin.translation, undefined);
+    assert.equal(pin.location.mapsUrl, "https://www.google.com/maps?q=12.345678,98.765432");
+    assert.equal(fs.existsSync(path.join(dir, "translations.jsonl")), false);
+    assert.equal(chat.messages.some((item) => item.from === "agent"), false);
+    assert.equal(seen.some((item) => item && item.text && /deliver to this location/i.test(item.text.body || "")), false);
+    assert.equal(asked.some((raw) => /الخليج الغربي|12\.345678/.test(raw)), false);
+  });
+});
+
+test("locations stay in the chat for shadow mode and still mark the chat unread", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.SHADOWLOC");
+    },
+    openaiRequest: () => modelBody(JSON.stringify({
+      messages: ["Yes, we can deliver to this location."]
+    }))
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const day = await req(port, "POST", "/webhook", locationWebhook("97455551212", "shadow-loc", {
+      latitude: 12.345678,
+      longitude: 98.765432,
+      name: "West Bay"
+    }, now));
+    assert.equal(day.status, 200);
+    assert.equal(seen.some((item) => item && (item.type === "text" || item.typing_indicator)), false);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455551212"].unread, 1);
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    const shadowChat = staffView.chats.find((item) => item.id === "wa:97455551212");
+    assert.equal(shadowChat.suggestions, undefined);
+    assert.equal(shadowChat.unread, 1);
+    const pin = shadowChat.messages.find((item) => item.type === "location");
+    assert.equal(pin.location.mapsUrl, "https://www.google.com/maps?q=12.345678,98.765432");
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    const suggestion = (ownerView.chats[0].suggestions || [])[0];
+    if (suggestion) {
+      assert.equal((suggestion.messages || []).some((text) => /deliver to this location/i.test(text)), false);
+    }
+  });
+});

@@ -846,6 +846,39 @@ test("thanks, ok, already-sent notes, yes-no checks, and complaints get short st
   assert.match(yes.text, /What would you like to order\?/);
 });
 
+test("a shared location is ignored and does not open or restart an order", () => {
+  const opening = turn({
+    text: "Location: West Bay · 12.345678, 98.765432",
+    type: "location",
+    firstReply: true
+  });
+  assert.equal(opening.action, "ignore");
+  assert.equal(opening.text, "");
+  assert.doesNotMatch(opening.text, /deliver to this location|What would you like to order|gift card/i);
+  assert.equal(opening.order.stage, "");
+
+  const midOrder = turn({
+    text: "Location: West Bay",
+    type: "location",
+    firstReply: false,
+    order: { productName: "Pastel", priceQar: 460, giftCard: null, stage: "gift-ask" }
+  });
+  assert.equal(midOrder.action, "ignore");
+  assert.equal(midOrder.order.stage, "gift-ask");
+  assert.equal(midOrder.order.productName, "Pastel");
+  assert.doesNotMatch(midOrder.text, /deliver to this location|What would you like to order/i);
+
+  const live = turn({
+    text: "Location: 12.345678, 98.765432",
+    type: "live_location",
+    firstReply: false,
+    order: { productName: "Pearl", priceQar: 550, giftCard: "", stage: "details" }
+  });
+  assert.equal(live.action, "ignore");
+  assert.equal(live.order.stage, "details");
+  assert.equal(live.order.productName, "Pearl");
+});
+
 test("an English gift card step still accepts an Arabic note after translation", () => {
   const asked = turn({
     text: "I would like the Pastel",

@@ -175,3 +175,17 @@ test("a customer video chimes once, including when the player url arrives later"
   ]);
   assert.equal(notify.hasNewCustomerMessage(video, withUrl), false);
 });
+
+test("a customer location chimes once", () => {
+  const open = notify.customerCounts([
+    chat("wa:97455551212", [{ from: "customer", text: "Hello", t: 10 }])
+  ]);
+  const pin = notify.customerCounts([
+    chat("wa:97455551212", [
+      { from: "customer", text: "Hello", t: 10 },
+      { from: "customer", type: "location", text: "Location: West Bay · 12.345678, 98.765432", t: 20 }
+    ])
+  ]);
+  assert.equal(notify.hasNewCustomerMessage(open, pin), true);
+  assert.equal(notify.hasNewCustomerMessage(pin, pin), false);
+});
