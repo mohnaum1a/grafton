@@ -89,6 +89,12 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg video.clip{display:block;width:280px;max-width:100%;max-height:240px;margin:4px 0;border-radius:8px;background:#111}
 .msg .video-missing{color:#52606d}
 .msg .video-caption{margin-top:4px}
+.msg.location-msg{min-width:min(240px,86%);max-width:min(340px,86%)}
+.msg .location-card{display:flex;flex-direction:column;gap:4px;margin:2px 0}
+.msg .location-kicker{font-size:12px;font-weight:700;color:#7a1f3d}
+.msg .location-name{font-weight:700}
+.msg .location-address,.msg .location-coords{color:#52606d}
+.msg .location-maps{font-weight:600}
 .video-preview{display:flex;gap:10px;align-items:center;margin-bottom:8px;padding:8px;border:1px solid #e3ded5;border-radius:10px;background:#faf8f4;max-width:320px}
 .video-preview[hidden]{display:none}
 .video-preview-player{width:120px;max-height:80px;border-radius:8px;background:#111}
@@ -168,6 +174,7 @@ body.doc-page{display:block;height:auto;background:#f2efe9}
   .msg.voice-msg{min-width:min(300px,92%);max-width:min(320px,92%)}
   .msg.pdf-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
   .msg.video-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
+  .msg.location-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
   .msg video.clip{width:240px}
   .msg audio.voice{width:280px;min-width:240px}
   .msg img.photo{max-height:220px}

@@ -89,6 +89,39 @@
   function isPdfMessage(m) {
     return Boolean(m && m.type === "document" && (m.document || /\.pdf$/i.test(pdfFilename(m)) || (typeof m.text === "string" && (m.text === "PDF" || m.text.indexOf("PDF: ") === 0 || /\.pdf$/i.test(m.text)))));
   }
+  function locationFields(m) {
+    const loc = m && m.location && typeof m.location === "object" ? m.location : {};
+    const name = typeof loc.name === "string" ? loc.name : "";
+    const address = typeof loc.address === "string" ? loc.address : "";
+    const latitude = Number(loc.latitude);
+    const longitude = Number(loc.longitude);
+    const hasCoords = Number.isFinite(latitude) && Number.isFinite(longitude);
+    const mapsUrl = safeMapsUrl(loc.mapsUrl) || (hasCoords ? safeMapsUrl(mapsUrlFor(latitude, longitude)) : "");
+    return { name, address, latitude, longitude, hasCoords, mapsUrl };
+  }
+  function mapsUrlFor(latitude, longitude) {
+    return "https://www.google.com/maps?q=" + String(latitude) + "," + String(longitude);
+  }
+  function safeMapsUrl(url) {
+    return typeof url === "string" && /^https:\/\/www\.google\.com\/maps\?q=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(url) ? url : "";
+  }
+  function locationPreview(m) {
+    const loc = locationFields(m);
+    if (loc.name) return "📍 " + loc.name;
+    if (loc.hasCoords) return "📍 Location";
+    return (m && m.text) || "📍 Location";
+  }
+  function locationHtml(m) {
+    const loc = locationFields(m);
+    const live = m && m.type === "live_location";
+    let html = '<div class="location-card"><div class="location-kicker">' + (live ? "Live location" : "Location") + "</div>";
+    if (loc.name) html += '<div class="location-name">' + esc(loc.name) + "</div>";
+    if (loc.address) html += '<div class="location-address">' + esc(loc.address) + "</div>";
+    if (loc.hasCoords) html += '<div class="location-coords">' + esc(String(loc.latitude) + ", " + String(loc.longitude)) + "</div>";
+    if (loc.mapsUrl) html += '<a class="location-maps" href="' + esc(loc.mapsUrl) + '" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>';
+    if (!loc.name && !loc.address && !loc.hasCoords) html += '<div class="location-missing">' + esc((m && m.text) || "Location") + "</div>";
+    return html + "</div>";
+  }
   function previewOf(m) {
     if (!m) return "";
     if (m.from === "system") return m.text || "";
@@ -108,6 +141,7 @@
       return prefix + (filename ? "PDF · " + filename : "PDF");
     }
     if (m.type === "document") return prefix + (m.text || "Document");
+    if (m.type === "location" || m.type === "live_location") return prefix + locationPreview(m);
     const shown = m.from === "customer" && m.translation ? m.translation : (m.text || "");
     return prefix + (m.link ? "Payment link sent" : shown);
   }
@@ -225,6 +259,8 @@
         ? '<div class="pdf-file"><span class="pdf-name">' + esc(filename) + '</span><span class="pdf-actions"><a class="pdf-open" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open</a><a class="pdf-download" href="' + esc(url) + '?download=1" download="' + esc(filename) + '">Download</a></span></div>'
         : '<div class="pdf-missing">This PDF couldn\'t be loaded.</div><div class="pdf-name">' + esc(filename) + "</div>";
       body = file + captionBlock(translatedCaption(m, caption, "PDF: "), caption, m, "pdf-caption");
+    } else if (m.type === "location" || m.type === "live_location") {
+      body = locationHtml(m);
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else if (m.from === "customer" && m.translation) {
@@ -234,7 +270,7 @@
     } else {
       body = esc(m.text);
     }
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + (m.type === "video" ? " video-msg" : "") + (isPdfMessage(m) ? " pdf-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
+    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + (m.type === "video" ? " video-msg" : "") + (isPdfMessage(m) ? " pdf-msg" : "") + (m.type === "location" || m.type === "live_location" ? " location-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {

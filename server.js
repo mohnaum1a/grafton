@@ -27,7 +27,7 @@
 // and that staff attribution are written under DATA_DIR (default: webhook-data
 // next to this file). Mount a persistent disk at that path on Render or the
 // files are lost on deploy. POST /api/chat updates assignment, labels, mode,
-// and read state. A new customer message, including a photo, a voice note, a PDF, or a video, marks that chat
+// and read state. A new customer message, including a photo, a voice note, a PDF, a video, or a shared location, marks that chat
 // unread for the whole team.
 // POST /api/chat with { read: true } marks it read. GET /api/messages does not.
 // Changing mode or read state does not send a WhatsApp message.
@@ -2363,6 +2363,7 @@ function createServer(options = {}) {
     const existing = translationMap();
     for (const item of items) {
       if (!item || !item.phone || !item.id) continue;
+      if (isLocationType(item.type)) continue;
       const original = inboundTranslateSource(item);
       if (!original || !bot.hasArabic(original)) continue;
       const key = item.phone + ":" + item.id;
@@ -3020,6 +3021,10 @@ function messageItem(msg, receivedAt, seen) {
     item.caption = clip(video && video.caption, 2000);
     if (safeMediaId(mediaId)) item.mediaKey = mediaKeyFor(mediaId);
   }
+  if (isLocationType(type)) {
+    const location = locationFromMessage(obj);
+    if (location) item.location = location;
+  }
   return item;
 }
 
@@ -3040,10 +3045,8 @@ function messageText(msg) {
     return filename ? "Document: " + filename : "Document";
   }
   if (type === "sticker") return "Sticker";
-  if (type === "location") {
-    const loc = asObject(msg.location);
-    const bits = [clip(loc && loc.name, 80), clip(loc && loc.address, 160)].filter(Boolean);
-    return bits.length ? "Location: " + bits.join(", ") : "Location";
+  if (isLocationType(type)) {
+    return locationLabel(locationFromMessage(msg));
   }
   if (type === "contacts") return contactLabel(msg.contacts);
   if (type === "button") return clip(asObject(msg.button) && msg.button.text, 200) || "Button";
@@ -3371,6 +3374,18 @@ function publicMessage(item, mediaDir) {
     }
     out.document = document;
   }
+  if (isLocationType(item.type)) {
+    const source = item.location && typeof item.location === "object" ? item.location : {};
+    const location = {};
+    if (typeof source.name === "string" && source.name) location.name = source.name;
+    if (typeof source.address === "string" && source.address) location.address = source.address;
+    if (Number.isFinite(source.latitude) && Number.isFinite(source.longitude)) {
+      location.latitude = source.latitude;
+      location.longitude = source.longitude;
+      location.mapsUrl = mapsUrlFor(source.latitude, source.longitude);
+    }
+    out.location = location;
+  }
   return out;
 }
 
@@ -3394,6 +3409,57 @@ function captionFromImageText(text) {
   if (value === "Image") return "";
   if (value.startsWith("Image: ")) return value.slice(7);
   return "";
+}
+
+function isLocationType(type) {
+  return type === "location" || type === "live_location";
+}
+
+function parseCoordinate(value, min, max) {
+  const number = typeof value === "number" ? value : (typeof value === "string" && value.trim() ? Number(value) : NaN);
+  if (!Number.isFinite(number) || number < min || number > max) return null;
+  return number;
+}
+
+function formatCoordinate(value) {
+  if (!Number.isFinite(value)) return "";
+  const text = String(value);
+  if (/e/i.test(text)) return value.toFixed(8).replace(/\.?0+$/, "");
+  return text;
+}
+
+function locationFromMessage(msg) {
+  const loc = asObject(msg && msg.location);
+  if (!loc) return null;
+  const latitude = parseCoordinate(loc.latitude, -90, 90);
+  const longitude = parseCoordinate(loc.longitude, -180, 180);
+  const name = clip(loc.name, 80);
+  const address = clip(loc.address, 160);
+  if (latitude == null && longitude == null && !name && !address) return null;
+  const location = {};
+  if (latitude != null && longitude != null) {
+    location.latitude = latitude;
+    location.longitude = longitude;
+  }
+  if (name) location.name = name;
+  if (address) location.address = address;
+  return location;
+}
+
+function locationLabel(location) {
+  if (!location) return "Location";
+  const bits = [];
+  if (location.name) bits.push(location.name);
+  if (location.address) bits.push(location.address);
+  if (Number.isFinite(location.latitude) && Number.isFinite(location.longitude)) {
+    bits.push(formatCoordinate(location.latitude) + ", " + formatCoordinate(location.longitude));
+  }
+  return bits.length ? "Location: " + bits.join(" · ") : "Location";
+}
+
+function mapsUrlFor(latitude, longitude) {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
+  return "https://www.google.com/maps?q=" + formatCoordinate(latitude) + "," + formatCoordinate(longitude);
 }
 
 function isMediaApiPath(page) {
