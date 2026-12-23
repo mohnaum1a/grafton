@@ -21,7 +21,9 @@ const KEEP_ENGLISH_FACTS = [
   "Keep product names, QAR prices, URLs, payment links, order numbers, and phone numbers in English exactly as they appear.",
   "Do not translate those items into Arabic, do not transliterate product names into Arabic script, and do not convert digits to Arabic-Indic numerals.",
   "Keep prices as Western digits plus QAR, for example Melia and QAR 350.",
-  "Keep order numbers such as #GFTN-1234, phone numbers such as +974 3348 9933, and URLs verbatim."
+  "Keep order numbers such as #GFTN-1234, phone numbers such as +974 3348 9933, and URLs verbatim.",
+  "Translate every other English word into Arabic. Do not leave leftover English at the start, middle, or end of the Arabic sentence.",
+  "Do not append English words such as today, please, okay, or across after the Arabic."
 ].join(" ");
 const EN_QA_PROMPT = [
   "Translate this Grafton Flowers WhatsApp reply from English into natural, warm, polite Qatari/Gulf Arabic.",
@@ -35,6 +37,25 @@ const BOT_QA_PROMPT = [
   KEEP_ENGLISH_FACTS,
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
+const LATIN_ALLOW = new Set([
+  "qar", "am", "pm", "whatsapp", "instagram", "grafton", "http", "https", "www", "com", "qa"
+]);
+const COMMON_ENGLISH = new Set([
+  "a", "an", "the", "and", "or", "but", "if", "to", "for", "of", "in", "on", "at", "by", "with", "from",
+  "is", "are", "was", "were", "be", "been", "am", "do", "does", "did", "can", "could", "would", "will",
+  "shall", "should", "may", "might", "must", "have", "has", "had", "i", "you", "we", "they", "he", "she",
+  "it", "me", "my", "your", "our", "their", "this", "that", "these", "those", "here", "there", "what",
+  "which", "who", "when", "where", "why", "how", "please", "kindly", "hello", "hi", "hey", "thanks",
+  "thank", "sorry", "yes", "okay", "ok", "sure", "welcome", "you're", "i'll", "we'll", "don't",
+  "good", "morning", "afternoon", "evening", "today", "tomorrow", "tonight", "now", "then", "just",
+  "also", "very", "really", "some", "any", "all", "more", "much", "many", "few", "lot", "one",
+  "order", "orders", "flower", "flowers", "bouquet", "gift", "card", "message", "delivery", "deliver",
+  "delivered", "time", "available", "unavailable", "price", "website", "photo", "photos", "picture",
+  "help", "check", "noted", "closed", "open", "visit", "see", "send", "share", "type", "like",
+  "want", "need", "take", "get", "make", "process", "payment", "link", "active", "minutes",
+  "across", "again", "once", "after", "before", "about", "into", "over", "under", "than",
+  "lovely", "great", "perfect", "fine", "right", "correct", "mean", "asked", "asking"
+]);
 const NUDGE_DELAY_MS = 60 * 60 * 1000;
 const NUDGE_TEXT = "Hi, it's just been some time. Have you had a chance to look at the website and decide what you like?";
 const SENDS_ARRANGEMENT_PHOTOS = false;
@@ -195,6 +216,7 @@ function handoverReason(text) {
   if (/\bcomplaints?\b|\bcomplain(?:ing|ed)?\b|\bunhappy\b|\bdisappointed\b|\bdamaged\b|\bwilted\b|\bterrible service\b|\bworst service\b/i.test(value)) {
     return "complaint";
   }
+  if (isMissingOrder(value) || isDeliveryProblem(value)) return "complaint";
   if (/\bcustoms?\b|\bbespoke\b|\bmake (?:this |it |one )?for me\b|\bmake me\b|\bartificial\b|\bgarlands?\b|\bspecial request\b/i.test(value)) {
     return "custom";
   }
@@ -205,7 +227,21 @@ function pauseReason(text) {
   const value = String(text || "");
   if (/\b(?:i(?:'ve| have)? paid|payment (?:is )?done|already paid|just paid|i transferred)\b/i.test(value)) return "paid";
   if (/\b(?:where is my order|track my order|has it been delivered|order status|check my order)\b/i.test(value)) return "order_status";
+  if (isMissingOrder(value)) return "order_status";
   return "";
+}
+
+function isMissingOrder(text) {
+  return /\b(?:did(?:n't| not) receive|have(?:n't| not) received|not received|never (?:arrived|received|came)|missing order|where(?:'s| is) my (?:order|flowers?|bouquet)|order (?:has not|hasn't) (?:arrived|come))\b/i.test(String(text || ""));
+}
+
+function isDeliveryProblem(text) {
+  const value = String(text || "");
+  if (/\b(?:extra|additional)\b.{0,24}\b(?:deliver(?:y)?|charge|riyal|qar)\b/i.test(value)) return true;
+  if (/\b(?:deliver(?:y)? charge|charge.{0,20}deliver)/i.test(value)) return true;
+  if (/\bnobody (?:was |is )?there\b|\bno one (?:was |is )?there\b|\bnobody (?:at|home)\b/i.test(value)) return true;
+  if (/\bwrong (?:location|address|pin)\b|\bcould(?:n't| not) (?:find|deliver)\b/i.test(value)) return true;
+  return false;
 }
 
 function blockReason(text) {
@@ -276,7 +312,9 @@ function englishStandIn(text) {
   if (!hasArabic(value)) return value;
   const plain = stripArabicMarks(value);
   if (isArabicGreeting(plain)) return "Hello";
-  if (/^(?:نعم|اي|أي|ايوه|أيوه|ايه|أيه|تمام|اوكي|أوكي|حسنا|حسناً|طيب)[.!؟?\s]*$/.test(plain)) return "yes";
+  if (/^(?:شكرا|شكراً|مشكور|مشكورين|تسلم|تسلمين)[.!؟?\s]*$/.test(plain)) return "Thank you";
+  if (/^(?:اوكي|أوكي|اوك|تم|طيب)[.!؟?\s]*$/.test(plain)) return "Ok";
+  if (/^(?:نعم|اي|أي|ايوه|أيوه|ايه|أيه|تمام|حسنا|حسناً)[.!؟?\s]*$/.test(plain)) return "yes";
   if (/^(?:لا|لأ|لاء)[.!؟?\s]*$/.test(plain)) return "no";
   if (/(?:لا أحتاج|ما أحتاج|بدون|ما أبي|ما ابي).{0,24}بطاقة|لا بطاقة/.test(plain)) return "No need gift card";
   if (/(?:أبي|ابي|أبغى|ابغى|أريد|اريد).{0,24}(?:أطلب|اطلب|ورد|زهور)/.test(plain)) return "I want to order flowers";
@@ -343,7 +381,7 @@ function preservedProductNames(source, catalog) {
   }
   const words = src.match(/\b[A-Z][A-Za-z0-9'-]{2,}\b/g) || [];
   for (const word of words) {
-    if (NAME_STOP.has(word.toLowerCase())) continue;
+    if (NAME_STOP.has(word.toLowerCase()) || COMMON_ENGLISH.has(word.toLowerCase())) continue;
     if (/^(The|This|That|These|Those|Please|Would|Hello|Okay|Yes|Kindly|Sorry|Thanks|Thank|Qatar|Call|Send|Visit)$/i.test(word)) continue;
     if (names.indexOf(word) === -1) names.push(word);
   }
@@ -380,11 +418,60 @@ function translationKeepsFacts(source, translated, catalog) {
   return true;
 }
 
+function allowedLatinTokens(source, catalog) {
+  const allowed = new Set(LATIN_ALLOW);
+  const src = String(source || "");
+  for (const name of preservedProductNames(src, catalog)) {
+    for (const part of String(name).split(/\s+/)) {
+      if (part) allowed.add(part.toLowerCase());
+    }
+  }
+  if (Array.isArray(catalog)) {
+    for (const product of catalog) {
+      const name = product && typeof product.name === "string" ? product.name : "";
+      if (!name || !new RegExp("\\b" + escapeRegExp(name) + "\\b").test(src)) continue;
+      for (const part of name.split(/\s+/)) {
+        if (part) allowed.add(part.toLowerCase());
+      }
+    }
+  }
+  const urls = preservedUrls(src);
+  for (const url of urls) {
+    const bits = String(url).match(/[A-Za-z0-9._-]+/g) || [];
+    for (const bit of bits) allowed.add(bit.toLowerCase());
+  }
+  return allowed;
+}
+
+function leftoverEnglishWords(source, translated, catalog) {
+  let text = String(translated || "");
+  for (const url of preservedUrls(text).concat(preservedUrls(source))) {
+    text = text.split(url).join(" ");
+  }
+  text = text.replace(/\bwww\.[^\s)]+/gi, " ");
+  text = text.replace(/QAR\s*\d+/gi, " ");
+  text = text.replace(/\+?\d[\d\s-]{6,20}\d/g, " ");
+  text = text.replace(/#?[A-Z]{2,}[A-Z0-9]*-\d+/g, " ");
+  const allowed = allowedLatinTokens(source, catalog);
+  const words = text.match(/[A-Za-z]{2,}/g) || [];
+  const leftover = [];
+  for (const word of words) {
+    if (allowed.has(word.toLowerCase())) continue;
+    leftover.push(word);
+  }
+  return leftover;
+}
+
+function translationIsCleanArabic(source, translated, catalog) {
+  return leftoverEnglishWords(source, translated, catalog).length === 0;
+}
+
 function validTranslation(source, translated, direction, catalog) {
   const text = clipText(translated, 4096);
   if (!text) return false;
   if (!translationKeepsFacts(source, text, catalog)) return false;
   if (direction === "en-ar" && /[A-Za-z]/.test(String(source || "")) && !hasArabic(text)) return false;
+  if (direction === "en-ar" && !translationIsCleanArabic(source, text, catalog)) return false;
   if (containsPaymentLink(text) && !containsPaymentLink(source)) return false;
   return true;
 }
@@ -751,14 +838,57 @@ function isGreetingOnly(text) {
   const value = String(text || "").trim();
   if (!value || value.length > 80) return false;
   if (/\b(?:order|flower|bouquet|available|price|refund|complaint|picture|photo)\b/i.test(value)) return false;
+  if (isThanks(value) || isOkAck(value) || isStatusUpdate(value)) return false;
   if (/^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day)|salam|salaam)[!.?\s,]*$/i.test(value)) return true;
   if (/^(?:hi|hello|hey)[,!.\s]+how(?:'s|s| is) it going[!.?\s]*$/i.test(value)) return true;
   if (/^how(?:'s|s| is) it going[!.?\s]*$/i.test(value)) return true;
-  return /^[\u0600-\u06FF\s!.?,]+$/.test(value);
+  if (isArabicGreeting(value)) return true;
+  return false;
 }
 
 function isYes(text) {
-  return /^(?:yes|yeah|yep|yup|sure|ok|okay|please)[.!\s]*$/i.test(String(text || "").trim());
+  return /^(?:yes|yeah|yep|yup|sure|please)[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function isOkAck(text) {
+  return /^(?:ok|okay|okey|k|alright|all right)[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function isThanks(text) {
+  return /^(?:thanks|thank you|thank u|thank yo|thx|ty)(?:\s+(?:so much|a lot))?[.!\s]*$/i.test(String(text || "").trim());
+}
+
+function isStatusUpdate(text) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (!value || value.length > 80) return false;
+  if (/^(?:done|sent|already sent)[.!\s]*$/i.test(value)) return true;
+  if (/^(?:i(?:'ve| have)? )?already (?:send|sent)(?: it| that| this)?[.!\s]*$/i.test(value)) return true;
+  if (/^\d{3,6}\s+done[.!\s]*$/i.test(value)) return true;
+  if (/^(?:order\s+)?(?:#?\d{3,6}|[A-Z]{2,}-\d+)\s+done[.!\s]*$/i.test(value)) return true;
+  return false;
+}
+
+function isConfirmQuestion(text) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  if (!value || value.length > 80) return false;
+  if (isPriceQuestion(value) || wantsToBrowse(value) || wantsGeneralOrder(value)) return false;
+  return /(?:\bright|\bcorrect|\byes)\s*\??$/i.test(value) && !/^(?:yes|yeah|yep|yup)[.!\s]*$/i.test(value);
+}
+
+function asksAboutCard(text) {
+  return /^(?:asking (?:for )?(?:a |the )?(?:gift )?card|(?:gift )?card\??|the card\??)$/i.test(String(text || "").trim());
+}
+
+function askingAboutArrangement(text, hasImage, catalog) {
+  if (hasImage) return true;
+  if (findNamedProducts(text, catalog).length) return true;
+  if (isPriceQuestion(text) || wantsThis(text) || refersToSpecificArrangement(text, catalog)) return true;
+  return /\b(?:available|do you have|is this|is that|this one|that one)\b/i.test(String(text || ""));
+}
+
+function collectingOrder(order) {
+  const stage = order && order.stage ? order.stage : "";
+  return stage === "quoted" || stage === "gift-ask" || stage === "gift-text" || stage === "details";
 }
 
 function isPriceQuestion(text) {
@@ -768,7 +898,7 @@ function isPriceQuestion(text) {
 function looksLikeOrderConfirm(text) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   if (!value || value.length > 80) return false;
-  if (isYes(value)) return true;
+  if (isYes(value) || isOkAck(value)) return true;
   return /^(?:ok(?:ay)?[,!]?\s+)?(?:i(?:'ll| will) (?:take|have) (?:it|that|this|the \w+)|i want (?:it|that|this|the \w+)|i(?:'d| would) like (?:it|that|this|the \w+)|can i get (?:it|that|the \w+)|let'?s go with (?:it|that|this|the \w+)|yes(?: please)?)[.!\s]*$/i.test(value);
 }
 
@@ -817,7 +947,7 @@ function asksTiming(text) {
 }
 
 function isShortAck(text) {
-  return /^(?:ok|okay|okey|k|sure|alright|all right|one sec|one second|one moment|hold on|got it|cool|thanks|thank you|thank u)[.!\s]*$/i.test(String(text || "").trim());
+  return /^(?:ok|okay|okey|k|sure|alright|all right|one sec|one second|one moment|hold on|got it|cool|thanks|thank you|thank u|thank yo)[.!\s]*$/i.test(String(text || "").trim());
 }
 
 function wantsThis(text) {
@@ -885,6 +1015,14 @@ function sendDecision(order, text, mode, label, note) {
   };
 }
 
+function handoverText(reason) {
+  if (reason === "refund") return "I'll check that refund with the team.";
+  if (reason === "custom") return "I'll check that request with the team.";
+  if (reason === "paid") return "Thanks, I'll check the payment with the team.";
+  if (reason === "order_status" || reason === "complaint") return "I'll check that for you.";
+  return "I'll check that for you.";
+}
+
 function handoverDecision(order, reason) {
   if (order) delete order._window;
   const notes = {
@@ -904,7 +1042,7 @@ function handoverDecision(order, reason) {
     needsModel: false,
     action: "handover",
     order,
-    text: "",
+    text: handoverText(reason),
     mode: "human",
     label: labels[reason] || "",
     note: notes[reason] || "Handed to the team. Bot paused.",
@@ -961,6 +1099,16 @@ function resolveTurn(input) {
   }
   if (isShopQuestion(text)) return sendDecision(order, withTone(shopText(), tone));
 
+  if (!collectingOrder(order) && !input.hasImage) {
+    if (isThanks(text)) return sendDecision(order, "You're welcome!");
+    if (isStatusUpdate(text)) return sendDecision(order, /done/i.test(text) ? "Ok" : "Thanks");
+    if (isOkAck(text)) return sendDecision(order, "Okay");
+    if (asksAboutCard(text)) return sendDecision(order, "Do you mean a gift card message?");
+    if (isConfirmQuestion(text) && !findNamedProducts(text, catalog).length) {
+      return sendDecision(order, "I'll check that for you.");
+    }
+  }
+
   if (order.stage === "gift-text") {
     if (giftCardDeclined(text)) {
       order.giftCard = "";
@@ -983,7 +1131,7 @@ function resolveTurn(input) {
       const remembered = rememberLogistics(order, text);
       return logisticsReply(order, tone, remembered.asap);
     }
-    if (order.stage === "gift-ask" && (isYes(text) || /^(?:yes|yeah|yep|sure)(?:[,.\s]+(?:please|i do|gift card))?[.!\s]*$/i.test(text))) {
+    if (order.stage === "gift-ask" && (isYes(text) || isOkAck(text) || /^(?:yes|yeah|yep|sure)(?:[,.\s]+(?:please|i do|gift card))?[.!\s]*$/i.test(text))) {
       order.stage = "gift-text";
       return sendDecision(order, withTone("Kindly type the gift card message.", tone));
     }
@@ -1043,6 +1191,10 @@ function resolveTurn(input) {
       return sendDecision(order, withTone(priceQuoteText(order), tone));
     }
   }
+  if (isPriceQuestion(text) && input.hasImage && input.model === undefined) {
+    delete order._window;
+    return { needsModel: true, action: "model", order, text: "", mode: "bot", label: "", note: "", reason: "" };
+  }
 
   if (order.stage === "quoted" && order.productName && !isPriceQuestion(text)) {
     const picked = looksLikeOrderConfirm(text) || wantsThis(text) || isBareProductPick(text, catalog);
@@ -1090,14 +1242,29 @@ function resolveTurn(input) {
 
   const applied = applyModelResult(input.model, catalog);
   if (applied.action === "handover") return handoverDecision(order, applied.reason);
+  if ((applied.action === "available" || applied.action === "fallback") && input.hasImage && isPriceQuestion(text) && !applied.product) {
+    return sendDecision(order, withTone("Kindly send the photo again, or tell us the name of the arrangement.\n" + WEBSITE_LINE, tone));
+  }
   if (applied.action === "available" && input.imageMissing && !findNamedProducts(text, catalog).length) {
     return sendDecision(order, withTone("Kindly send the photo again, or tell us the name of the arrangement.\n" + WEBSITE_LINE, tone));
   }
   if (applied.action === "available") {
+    if (!askingAboutArrangement(text, input.hasImage, catalog) && !isPriceQuestion(text)) {
+      order.stage = order.stage || "greeted";
+      return sendDecision(order, withTone("How can I help you?", tone));
+    }
     applyProduct(order, applied.product);
+    if (isPriceQuestion(text)) {
+      order.stage = "quoted";
+      order.giftCard = null;
+      return sendDecision(order, withTone(priceQuoteText(order), tone));
+    }
     return startGift(order, tone);
   }
   if (applied.action === "unavailable") {
+    if (isConfirmQuestion(text) || isThanks(text) || isOkAck(text) || isStatusUpdate(text) || asksAboutCard(text)) {
+      return sendDecision(order, withTone(isThanks(text) ? "You're welcome!" : "I'll check that for you.", tone));
+    }
     if (!input.hasImage && !refersToSpecificArrangement(text, catalog)) {
       order.stage = "ask-item";
       return sendDecision(order, withTone(orderIntentBody(catalog, tone.now, order), tone));
@@ -1250,6 +1417,8 @@ const WORDING_PROMPT = [
   "Answer the customer's question first. Photos, delivery areas, and prices come before the next step. Then gently steer forward.",
   "Acknowledge what the customer just said, then move one step forward. If a gift card names someone, you can use that name, and a nice card can be called a lovely message. Confirm their delivery time in plain words, such as around 6 pm today.",
   "Do not repeat a question already asked in the recent Grafton messages. If they only say ok, sure, or one sec, wait for the details instead of asking the question again word for word.",
+  "If they thank you, say you're welcome. If they say ok, already sent it, or done, acknowledge briefly. Do not restart the sale, list arrangements, or ask what they would like to order unless they asked to order.",
+  "Answer a yes-or-no question directly. If you cannot confirm it, say you'll check. Do not reply to a delivery problem or a missing order by offering a new arrangement.",
   "If a detail is already answered, do not ask for it again.",
   "Do not ask for a delivery date. Do not ask for a detail this step does not need.",
   "Use only catalog names and their exact QAR prices. The examples below show the voice, not prices. Use only https://graftonflowersqatar.com/ and the Instagram page if the step mentions them.",
@@ -1264,6 +1433,7 @@ const NAME_STOP = new Set([
   "hello", "okay", "kindly", "qatar", "would", "please", "these", "there", "what", "delivery",
   "lovely", "around", "usually", "quicker", "works", "sara", "could", "share",
   "today", "tomorrow", "morning", "evening", "afternoon", "grafton", "unfortunately", "available",
+  "you're", "welcome", "okay",
   "message", "mobile", "number", "order", "flowers", "bouquet", "great", "sure", "noted", "closed",
   "moment", "website", "arrangements", "arrangement", "standard", "minutes", "payment", "link", "active",
   "preparation", "confirmed", "business", "hours", "visit", "trouble", "purchasing", "online",
@@ -1347,6 +1517,11 @@ function wordingStep(template) {
   if (/which one would you like|which one you would like/i.test(text)) return "which";
   if (/send the photo again/i.test(text)) return "resend-photo";
   if (/deliver to this location/i.test(text)) return "location";
+  if (/you're welcome/i.test(text)) return "welcome";
+  if (/^(?:Okay|Thanks|Ok)$/i.test(text.trim())) return "ack";
+  if (/I'll check that/i.test(text)) return "check";
+  if (/gift card message\?/i.test(text)) return "ask-card";
+  if (/how can I help you/i.test(text)) return "help";
   return "greet";
 }
 
@@ -1370,6 +1545,11 @@ function conveysStep(template, body) {
     which: /which/i,
     "resend-photo": /photo|name/i,
     location: /location|deliver/i,
+    welcome: /welcome/i,
+    ack: /ok|okay|thanks/i,
+    check: /check/i,
+    "ask-card": /gift card/i,
+    help: /help/i,
     greet: /help|order|flowers/i
   };
   const extra = [];
@@ -1501,7 +1681,12 @@ module.exports = {
   buildTranslateRequest,
   parseTranslation,
   translationKeepsFacts,
+  leftoverEnglishWords,
+  translationIsCleanArabic,
   validTranslation,
+  isThanks,
+  isStatusUpdate,
+  isConfirmQuestion,
   EN_QA_PROMPT,
   BOT_QA_PROMPT,
   SHADOW_NIGHT_TEXT,

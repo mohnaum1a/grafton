@@ -1219,7 +1219,7 @@ function createServer(options = {}) {
           index += 1;
         }
         const customerMessage = customerParts.join("\n");
-        const match = suggestions.find((item) => item && item.customerText === customerMessage);
+        const match = suggestionForExport(suggestions, customerMessage);
         const suggestionT = match && Number.isFinite(match.t) ? match.t : 0;
         if (customerT < sinceMs && suggestionT < sinceMs) continue;
         rows.push({
@@ -1607,11 +1607,13 @@ function createServer(options = {}) {
       const decision = bot.resolveTurn(Object.assign({}, input, { text: bot.blockReason(text) ? text : originalText }));
       keepOriginalGiftCard(decision, previousGift, originalText);
       if (quiet) {
-        await storeShadowSuggestion(phone, ids, originalText, decision, transcript, []);
+        const messages = await shadowDecisionMessages(decision, transcript, [], bot.normalizeLang(state.chats[phone] && state.chats[phone].customerLang));
+        await storeShadowSuggestion(phone, ids, originalText, decision, transcript, messages);
         await maybeShadowNightNotice(phone);
         return;
       }
-      applyBotDecision(state, phone, decision, ids);
+      await sendHandoverAck(phone, decision, state.chats[phone] && state.chats[phone].customerLang);
+      applyBotDecision(loadState(), phone, decision, ids);
       return;
     }
     if (!bot.windowOpen(messageAt, nowMs())) {
@@ -1665,9 +1667,8 @@ function createServer(options = {}) {
     if (quiet) {
       let messages = [];
       let action = decision.action;
-      if (action === "send" && bot.isSafeBotText(decision.text)) {
-        messages = await wordMessages(decision.text, transcript, input.catalog);
-        messages = (await localizeBotMessages(messages, customerLang)).messages;
+      if ((action === "send" || action === "handover") && decision.text && bot.isSafeBotText(decision.text)) {
+        messages = await shadowDecisionMessages(decision, transcript, input.catalog, customerLang);
       } else if (action === "send") {
         action = "handover";
       }
@@ -1682,6 +1683,7 @@ function createServer(options = {}) {
       return;
     }
     if (decision.action === "handover") {
+      await sendHandoverAck(phone, decision, customerLang);
       applyBotDecision(loadState(), phone, decision, ids);
       return;
     }
@@ -1781,6 +1783,29 @@ function createServer(options = {}) {
     const state = loadState();
     if (state.unreadable || !state.chats) return null;
     return state.chats[phone] || { mode: "bot" };
+  }
+
+  function suggestionForExport(suggestions, customerMessage) {
+    const list = Array.isArray(suggestions) ? suggestions : [];
+    const exact = list.find((item) => item && item.customerText === customerMessage);
+    if (exact) return exact;
+    const parts = String(customerMessage || "").split("\n").filter(Boolean);
+    if (parts.length < 2) return null;
+    const hits = [];
+    for (const part of parts) {
+      const hit = list.find((item) => item && item.customerText === part);
+      if (hit) hits.push(hit);
+    }
+    if (!hits.length) return null;
+    const messages = [];
+    for (const hit of hits) {
+      if (Array.isArray(hit.messages)) messages.push(...hit.messages);
+    }
+    return {
+      t: hits[hits.length - 1].t,
+      at: hits[hits.length - 1].at,
+      messages
+    };
   }
 
   function suggestionExists(chat, ids) {
@@ -2074,7 +2099,7 @@ function createServer(options = {}) {
   async function askModel(key, request) {
     const payload = bot.buildModelRequest(request);
     if (key && JSON.stringify(payload).indexOf(key) !== -1) return null;
-    const result = await deliverOpenAI(key, payload);
+    const result = await withTimeout(deliverOpenAI(key, payload), 8000);
     if (!result || typeof result.status !== "number" || result.status < 200 || result.status >= 300) return null;
     return bot.parseModelContent(bot.completionText(result.body));
   }
@@ -2085,6 +2110,27 @@ function createServer(options = {}) {
       timer = setTimeout(() => reject(new Error("timeout")), ms);
     });
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  async function shadowDecisionMessages(decision, transcript, catalog, lang) {
+    if (!decision || !decision.text || !bot.isSafeBotText(decision.text)) return [];
+    const worded = decision.action === "handover"
+      ? bot.splitFallback(decision.text)
+      : await wordMessages(decision.text, transcript, catalog);
+    return (await localizeBotMessages(worded, lang)).messages;
+  }
+
+  async function sendHandoverAck(phone, decision, lang) {
+    if (!decision || !decision.text || !bot.isSafeBotText(decision.text)) return;
+    if (!configuredAccessToken()) return;
+    const worded = bot.splitFallback(decision.text);
+    const localized = await localizeBotMessages(worded, lang);
+    const messages = localized.messages;
+    for (let i = 0; i < messages.length; i++) {
+      if (i) await waitBubble(messages[i]);
+      const sent = await sendBotMessage(phone, messages[i], localized.originals[i] || "");
+      if (!sent.ok) break;
+    }
   }
 
   async function wordMessages(template, transcript, catalog) {
@@ -2268,19 +2314,6 @@ function createServer(options = {}) {
       return "";
     }
     try {
-      const payload = bot.buildTranslateRequest({
-        model: configuredModel(),
-        text: source,
-        direction,
-        bot: extra && extra.bot === true
-      });
-      if (JSON.stringify(payload).indexOf(key) !== -1) return "";
-      const result = await withTimeout(deliverOpenAI(key, payload), 8000);
-      if (!result || result.status < 200 || result.status >= 300) {
-        console.error("translation fallback: model_error");
-        return "";
-      }
-      const translated = bot.parseTranslation(bot.completionText(result.body));
       let catalog = [];
       if (direction === "en-ar") {
         try {
@@ -2289,11 +2322,27 @@ function createServer(options = {}) {
           catalog = [];
         }
       }
-      if (!bot.validTranslation(source, translated, direction, catalog)) {
-        console.error("translation fallback: invalid");
-        return "";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const payload = bot.buildTranslateRequest({
+          model: configuredModel(),
+          text: attempt === 0 ? source : (source + "\n\nTranslate every remaining English word into Arabic. Keep only product names, QAR prices, URLs, order numbers, and phone numbers in English."),
+          direction,
+          bot: extra && extra.bot === true
+        });
+        if (JSON.stringify(payload).indexOf(key) !== -1) return "";
+        const result = await withTimeout(deliverOpenAI(key, payload), 8000);
+        if (!result || result.status < 200 || result.status >= 300) {
+          console.error("translation fallback: model_error");
+          continue;
+        }
+        const translated = bot.parseTranslation(bot.completionText(result.body));
+        if (!bot.validTranslation(source, translated, direction, catalog)) {
+          console.error("translation fallback: invalid");
+          continue;
+        }
+        return translated;
       }
-      return translated;
+      return "";
     } catch (err) {
       console.error("translation fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));
       return "";
