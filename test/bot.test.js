@@ -64,22 +64,23 @@ test("payment links and the other shop number are not safe to send", () => {
   assert.equal(bot.redactForModel("Paid at https://graftonflowersqatar.com/en/checkout?order_id=GFTN-1#access=secret"), "Paid at [link removed]");
 });
 
-test("complaints, refunds, and custom requests hand over with no reply text", () => {
+test("complaints, refunds, and custom requests hand over with a short check", () => {
   const refund = turn({ text: "I want a refund please" });
   assert.equal(refund.action, "handover");
   assert.equal(refund.reason, "refund");
   assert.equal(refund.mode, "human");
-  assert.equal(refund.text, "");
+  assert.match(refund.text, /check that refund/i);
   assert.equal(refund.label, "Complaint");
 
   const complaint = turn({ text: "I have a complaint about the flowers" });
   assert.equal(complaint.reason, "complaint");
   assert.equal(complaint.mode, "human");
+  assert.match(complaint.text, /I'll check that for you/);
 
   const custom = turn({ text: "Can you make a custom bouquet for me" });
   assert.equal(custom.reason, "custom");
   assert.equal(custom.mode, "human");
-  assert.equal(custom.text, "");
+  assert.match(custom.text, /check that request/i);
 });
 
 test("an available arrangement asks about a gift card before the mobile number", () => {
@@ -746,6 +747,103 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
     "اتصل علينا.",
     "en-ar"
   ), false);
+  assert.equal(bot.validTranslation(
+    "Would you like to have a gift card message sent across?",
+    "تبون نرسل رسالة بطاقة هدية across؟",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "Hello, good afternoon.",
+    "مرحبا، مساء الخير today",
+    "en-ar"
+  ), false);
+  assert.equal(bot.validTranslation(
+    "How can I help you?",
+    "حاضر. How can I help you?",
+    "en-ar"
+  ), false);
+  assert.deepEqual(bot.leftoverEnglishWords(
+    "Melia is QAR 350. https://graftonflowersqatar.com/",
+    "Melia بـ QAR 350. https://graftonflowersqatar.com/ today",
+    CATALOG.concat([{ name: "Melia", priceQar: 350 }])
+  ), ["today"]);
+  assert.equal(bot.validTranslation(
+    "Melia is QAR 350. https://graftonflowersqatar.com/",
+    "Melia بـ QAR 350. تقدر تشوف الباقي على https://graftonflowersqatar.com/",
+    "en-ar",
+    CATALOG.concat([{ name: "Melia", priceQar: 350 }])
+  ), true);
+  assert.match(JSON.stringify(bot.buildTranslateRequest({
+    direction: "en-ar",
+    bot: true,
+    text: "You're welcome!"
+  })), /Do not leave leftover English/);
+});
+
+test("thanks, ok, already-sent notes, yes-no checks, and complaints get short staff-like replies", () => {
+  const thanks = turn({ text: "Thank yo", firstReply: false });
+  assert.equal(thanks.action, "send");
+  assert.equal(thanks.text, "You're welcome!");
+  assert.doesNotMatch(thanks.text, /help you|what would you like to order/i);
+
+  const welcome = turn({ text: "Thank you", firstReply: false });
+  assert.equal(welcome.text, "You're welcome!");
+
+  const ok = turn({ text: "Ok", firstReply: false });
+  assert.equal(ok.text, "Okay");
+  assert.doesNotMatch(ok.text, /what would you like to order/i);
+
+  const sent = turn({ text: "I already send it", firstReply: false });
+  assert.equal(sent.text, "Thanks");
+
+  const done = turn({ text: "0088 done", firstReply: false });
+  assert.equal(done.text, "Ok");
+
+  const confirm = turn({
+    text: "Crunchy flower right",
+    firstReply: false,
+    model: { action: "reply", available: false, suggestions: ["Cruz", "Pastel", "Pearl"] }
+  });
+  assert.equal(confirm.needsModel, false);
+  assert.equal(confirm.text, "I'll check that for you.");
+  assert.doesNotMatch(confirm.text, /What would you like to order|Cruz|graftonflowersqatar/i);
+
+  const card = turn({ text: "Asking card", firstReply: false });
+  assert.equal(card.text, "Do you mean a gift card message?");
+
+  const missing = turn({
+    text: "I did not receive my order",
+    firstReply: false,
+    model: { action: "reply", available: true, productName: "Pearl" }
+  });
+  assert.equal(missing.action, "handover");
+  assert.equal(missing.mode, "human");
+  assert.match(missing.text, /I'll check that for you/);
+  assert.doesNotMatch(missing.text, /Pearl|gift card/i);
+
+  const delivery = turn({
+    text: "The receiver gave a Thumama location and nobody was there, please add 20 riyal extra delivery charge",
+    firstReply: false,
+    model: { action: "reply", available: true, productName: "Pearl" }
+  });
+  assert.equal(delivery.action, "handover");
+  assert.match(delivery.text, /I'll check that for you/);
+  assert.doesNotMatch(delivery.text, /Pearl is available|gift card/i);
+
+  const priced = turn({
+    text: "How much is this one",
+    type: "image",
+    hasImage: true,
+    firstReply: false,
+    model: { action: "reply", available: true, productName: "Pearl" }
+  });
+  assert.equal(priced.order.stage, "quoted");
+  assert.match(priced.text, /Pearl is QAR 550/);
+  assert.match(priced.text, /Would you like to order it\?/);
+  assert.doesNotMatch(priced.text, /gift card/i);
+
+  const yes = turn({ text: "Yes", firstReply: false });
+  assert.match(yes.text, /What would you like to order\?/);
 });
 
 test("an English gift card step still accepts an Arabic note after translation", () => {

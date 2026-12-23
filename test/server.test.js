@@ -1692,16 +1692,16 @@ test("complaints, refunds, and custom requests switch the chat to Human", async 
       const posted = await req(port, "POST", "/webhook", recentPayload(phone, "case-" + phone, { type: "text", text: { body: text } }));
       assert.equal(posted.status, 200, text);
     }
-    assert.equal(wa, 0);
     assert.equal(ai, 0);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     for (const [phone, text, reason, note] of cases) {
       const chat = listed.chats.find((item) => item.id === "wa:" + phone);
       assert.equal(chat.mode, "human", reason);
-      assert.equal(chat.messages.some((item) => item.from === "agent"), false, text);
+      assert.equal(chat.messages.some((item) => item.from === "agent" && /check/i.test(item.text)), true, text);
       assert.equal(chat.messages.some((item) => item.text === note), true, note);
       if (reason !== "custom") assert.equal(chat.labels.includes("Complaint"), true, reason);
     }
+    assert.ok(wa >= 3);
     const privacy = await req(port, "GET", "/privacy");
     assert.equal(privacy.status, 200);
   });
@@ -4586,6 +4586,32 @@ function openaiContent(info) {
   };
 }
 
+function arabicKeepingFacts(english) {
+  const src = String(english || "");
+  const kept = [];
+  const urls = src.match(/https?:\/\/[^\s)]+/gi) || [];
+  for (const url of urls) kept.push(url.replace(/[.,;:]+$/, ""));
+  const www = src.match(/\bwww\.[^\s)]+/gi) || [];
+  for (const url of www) kept.push(url.replace(/[.,;:]+$/, ""));
+  const prices = src.match(/QAR\s*\d+/gi) || [];
+  for (const price of prices) kept.push(price);
+  const phones = src.match(/\+?\d[\d\s-]{6,20}\d/g) || [];
+  for (const phone of phones) kept.push(phone);
+  const orders = src.match(/#?[A-Z]{2,}[A-Z0-9]*-\d+/g) || [];
+  for (const order of orders) kept.push(order);
+  for (const name of ["Pastel", "Cruz", "Pearl", "Melia", "Savannah", "Red Lacey"]) {
+    if (new RegExp("\\b" + name + "\\b").test(src) && kept.indexOf(name) === -1) kept.push(name);
+  }
+  const digits = src.match(/\d+/g) || [];
+  for (const amount of digits) {
+    if (kept.join(" ").indexOf(amount) === -1) kept.push(amount);
+  }
+  if (/\bAM\b/.test(src)) kept.push("AM");
+  if (/\bpm\b/i.test(src)) kept.push("pm");
+  if (/WhatsApp/i.test(src)) kept.push("WhatsApp");
+  return ("أكيد، " + kept.join(" ") + " تمام.").replace(/\s+/g, " ").trim();
+}
+
 function translationAwareOpenAI(info, next) {
   const parts = openaiContent(info);
   if (/customer message from Arabic/.test(parts.system)) {
@@ -4597,7 +4623,7 @@ function translationAwareOpenAI(info, next) {
     return modelBody(JSON.stringify({ translation: mapped[parts.user] || ("Translated: " + parts.user) }));
   }
   if (/Qatari\/Gulf Arabic/.test(parts.system)) {
-    return modelBody(JSON.stringify({ translation: "حاضر. " + parts.user }));
+    return modelBody(JSON.stringify({ translation: arabicKeepingFacts(parts.user) }));
   }
   if (typeof next === "function") return next(info);
   return modelBody(JSON.stringify({ messages: ["Hello, good afternoon.", "How can I help you?"] }));
@@ -4695,13 +4721,15 @@ test("an English reply is translated to Qatari Arabic on Send and both texts sta
     }), auth);
     assert.equal(sent.status, 200);
     const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
-    assert.equal(outbound[outbound.length - 1], "حاضر. The roses are ready. Pastel is QAR 460.");
+    assert.equal(outbound[outbound.length - 1], arabicKeepingFacts("The roses are ready. Pastel is QAR 460."));
     assert.match(outbound[outbound.length - 1], /Pastel/);
     assert.match(outbound[outbound.length - 1], /QAR 460/);
+    assert.match(outbound[outbound.length - 1], /[\u0600-\u06FF]/);
+    assert.doesNotMatch(outbound[outbound.length - 1], /\b(?:The|roses|are|ready)\b/);
     assert.doesNotMatch(outbound[outbound.length - 1], /[٠-٩]/);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
-    assert.equal(agent.text, "حاضر. The roses are ready. Pastel is QAR 460.");
+    assert.equal(agent.text, arabicKeepingFacts("The roses are ready. Pastel is QAR 460."));
     assert.equal(agent.originalEnglish, "The roses are ready. Pastel is QAR 460.");
     const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
     assert.match(stored, /"originalEnglish":"The roses are ready. Pastel is QAR 460."/);
@@ -4943,8 +4971,83 @@ test("the bot replies in Qatari Arabic for an Arabic conversation and shadow sug
       text: "We can help with that."
     }), staff);
     assert.equal(replied.status, 200);
-    assert.equal(seen[seen.length - 1].text.body, "حاضر. We can help with that.");
+    assert.equal(seen[seen.length - 1].text.body, arabicKeepingFacts("We can help with that."));
+    assert.match(seen[seen.length - 1].text.body, /[\u0600-\u06FF]/);
+    assert.doesNotMatch(seen[seen.length - 1].text.body, /\b(?:We|can|help|with|that)\b/);
     const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
     assert.equal(disk.chats["97455551313"].customerLang, "ar");
   });
 });
+
+test("shadow export keeps suggestions for back-to-back customer messages and Arabic stays free of leftover English", async () => {
+  const now = Date.parse("2026-12-22T12:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    staff: staffOptions(),
+    clock: () => now,
+    whatsappRequest: () => acceptedGraph("wamid.SHADOWFIX"),
+    mediaRequest: () => ({ mimeType: "image/jpeg", bytes: TINY_JPEG }),
+    openaiRequest: (info) => {
+      const raw = JSON.stringify(info.payload);
+      if (/Qatari\/Gulf Arabic/.test(raw) && /gift card message sent across/.test(raw)) {
+        return modelBody(JSON.stringify({ translation: "تبون بطاقة هدية across؟" }));
+      }
+      return translationAwareOpenAI(info, () => modelBody(JSON.stringify({
+        action: "reply",
+        available: true,
+        productName: "Pearl"
+      })));
+    }
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    await req(port, "POST", "/webhook", imageWebhook("97455550021", "price-photo", {
+      id: "price-photo",
+      mime_type: "image/jpeg",
+      caption: "How much is this one"
+    }, now));
+    await req(port, "POST", "/webhook", recentPayload("97455550021", "asking-card", {
+      type: "text",
+      text: { body: "Asking card" }
+    }, now + 1000));
+    await req(port, "POST", "/webhook", recentPayload("97455550022", "missing-order", {
+      type: "text",
+      text: { body: "I did not receive my order" }
+    }, now));
+    await req(port, "POST", "/webhook", recentPayload("97455550023", "arabic-hi", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }, now));
+
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, "inbox-state.json"), "utf8"));
+    assert.equal(disk.chats["97455550021"].suggestions.length, 2);
+    assert.match(disk.chats["97455550021"].suggestions[0].messages.join("\n"), /Pearl is QAR 550|QAR 550/);
+    assert.equal(disk.chats["97455550021"].suggestions[1].messages.join("\n"), "Do you mean a gift card message?");
+    assert.match(disk.chats["97455550022"].suggestions[0].messages.join("\n"), /I'll check that for you/);
+
+    const exported = JSON.parse((await req(port, "GET", "/api/shadow-export", null, owner)).body.toString("utf8"));
+    const photoRow = exported.rows.find((row) => row.customerMessage === "Image: How much is this one\nAsking card");
+    assert.ok(photoRow);
+    assert.ok(photoRow.botSuggestions.length > 0);
+    assert.match(photoRow.botSuggestions.join("\n"), /QAR 550/);
+    assert.match(photoRow.botSuggestions.join("\n"), /gift card message/);
+    const complaintRow = exported.rows.find((row) => row.customerMessage === "I did not receive my order");
+    assert.ok(complaintRow.botSuggestions.length > 0);
+    const arabicRow = exported.rows.find((row) => row.customerMessage === "السلام عليكم");
+    assert.ok(arabicRow.botSuggestions.every((text) => /[\u0600-\u06FF]/.test(text)));
+    assert.equal(arabicRow.botSuggestions.some((text) => /\b(?:Hello|good|afternoon|How|can|help)\b/.test(text)), false);
+    assert.equal(botHasPaymentLink(arabicRow.botSuggestions.join("\n")), false);
+  });
+});
+
+function botHasPaymentLink(text) {
+  return /pay\.example|checkout\?order_id=|66635344/.test(String(text || ""));
+}
