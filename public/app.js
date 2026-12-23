@@ -108,13 +108,16 @@
   function osmEmbedUrl(latitude, longitude) {
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
     const pad = 0.01;
-    const minLat = Math.max(-90, latitude - pad);
-    const maxLat = Math.min(90, latitude + pad);
-    const minLng = Math.max(-180, longitude - pad);
-    const maxLng = Math.min(180, longitude + pad);
+    const minLat = roundCoord(Math.max(-90, latitude - pad));
+    const maxLat = roundCoord(Math.min(90, latitude + pad));
+    const minLng = roundCoord(Math.max(-180, longitude - pad));
+    const maxLng = roundCoord(Math.min(180, longitude + pad));
     return "https://www.openstreetmap.org/export/embed.html?bbox=" +
       minLng + "," + minLat + "," + maxLng + "," + maxLat +
       "&layer=mapnik&marker=" + latitude + "," + longitude;
+  }
+  function roundCoord(value) {
+    return String(Number(value.toFixed(6)));
   }
   function safeOsmEmbedUrl(url) {
     return typeof url === "string" && /^https:\/\/www\.openstreetmap\.org\/export\/embed\.html\?bbox=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?&layer=mapnik&marker=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(url) ? url : "";
