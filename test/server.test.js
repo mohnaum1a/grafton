@@ -5282,3 +5282,165 @@ test("locations stay in the chat for shadow mode and still mark the chat unread"
     }
   });
 });
+
+test("learned lessons stay owner-only, reach the reply prompt, and do not let shadow mode send", async () => {
+  const seen = [];
+  const prompts = [];
+  const now = Date.parse("2026-12-23T10:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.LEARN");
+    },
+    openaiRequest: (info) => {
+      const raw = JSON.stringify(info.payload);
+      prompts.push(raw);
+      if (/review Grafton Flowers WhatsApp shadow-mode cases/.test(raw)) {
+        return modelBody(JSON.stringify({
+          lessons: [{
+            when: "customer asks for a large size",
+            lesson: "Say all arrangements are medium.",
+            example: "All our arrangements are medium."
+          }]
+        }));
+      }
+      if (raw.includes("Required meaning")) {
+        if (/all arrangements are medium/i.test(raw) && /large size/i.test(raw)) {
+          return modelBody(JSON.stringify({ messages: ["All our arrangements are medium."] }));
+        }
+        return modelBody(JSON.stringify({ messages: ["I'll check if there's a larger size."] }));
+      }
+      return modelBody(JSON.stringify({ action: "reply", available: false, suggestions: [] }));
+    }
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const staff = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    assert.equal((await req(port, "GET", "/api/lessons")).status, 401);
+    assert.equal((await req(port, "GET", "/api/lessons", null, staff)).status, 403);
+    assert.equal((await req(port, "POST", "/api/lessons/learn", "{}", Object.assign({
+      "Content-Type": "application/json"
+    }, staff))).status, 403);
+
+    await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    await req(port, "POST", "/webhook", recentPayload("97455551919", "size-1", {
+      type: "text",
+      text: { body: "You have large size?" }
+    }, now));
+    assert.equal(seen.some((item) => item && item.text && item.text.body), false);
+    const staffView = JSON.parse((await req(port, "GET", "/api/messages", null, staff)).body.toString("utf8"));
+    assert.equal(staffView.chats[0].suggestions, undefined);
+    const replied = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551919",
+      text: "All our arrangements are medium."
+    }), staff);
+    assert.equal(replied.status, 200);
+    seen.length = 0;
+
+    const learned = await req(port, "POST", "/api/lessons/learn", "{}", Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(learned.status, 200);
+    const learnedBody = JSON.parse(learned.body.toString("utf8"));
+    assert.equal(learnedBody.added.length, 1);
+    assert.match(learnedBody.added[0].lesson, /medium/);
+    const listed = JSON.parse((await req(port, "GET", "/api/lessons", null, owner)).body.toString("utf8"));
+    assert.equal(listed.lessons.length, 1);
+    const disk = fs.readFileSync(path.join(dir, "bot-lessons.json"), "utf8");
+    assert.equal(disk.includes("97455551919"), false);
+    assert.equal(disk.includes("You have large size?"), false);
+
+    const again = JSON.parse((await req(port, "POST", "/api/lessons/learn", "{}", Object.assign({
+      "Content-Type": "application/json"
+    }, owner))).body.toString("utf8"));
+    assert.equal(again.added.length, 0);
+    assert.equal(again.lessons.length, 1);
+
+    await req(port, "POST", "/webhook", recentPayload("97455551919", "size-2", {
+      type: "text",
+      text: { body: "You have large size?" }
+    }, now + 2000));
+    assert.equal(seen.filter((item) => item && item.text && /larger size|medium/i.test(item.text.body || "")).length, 0);
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    const latest = ownerView.chats[0].suggestions[ownerView.chats[0].suggestions.length - 1];
+    assert.match((latest.messages || []).join("\n"), /All our arrangements are medium/);
+    assert.equal(prompts.some((item) => /Learned lessons from staff replies/.test(item) && /large size/.test(item)), true);
+
+    const removed = await req(port, "POST", "/api/lessons/remove", JSON.stringify({ id: listed.lessons[0].id }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(removed.status, 200);
+    assert.equal(JSON.parse(removed.body.toString("utf8")).lessons.length, 0);
+    assert.equal((await req(port, "POST", "/api/lessons/remove", JSON.stringify({ id: listed.lessons[0].id }), Object.assign({
+      "Content-Type": "application/json"
+    }, staff))).status, 403);
+  });
+});
+
+test("a stored lesson is read on the next bot draft without a restart", async () => {
+  const prompts = [];
+  const sent = [];
+  const now = Date.parse("2026-12-23T10:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    staff: staffOptions(),
+    clock: () => now,
+    whatsappRequest: (info) => {
+      sent.push(info.payload);
+      return acceptedGraph("wamid.LESSON");
+    },
+    openaiRequest: (info) => {
+      const raw = JSON.stringify(info.payload);
+      prompts.push(raw);
+      if (raw.includes("Required meaning")) {
+        return modelBody(JSON.stringify({
+          messages: [/all arrangements are medium/i.test(raw) ? "All our arrangements are medium." : "I'll check if there's a larger size."]
+        }));
+      }
+      return modelBody(JSON.stringify({ action: "reply", available: false }));
+    }
+  }, async (port, dir) => {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    fs.writeFileSync(path.join(dir, "bot-lessons.json"), JSON.stringify({
+      lessons: [{
+        id: "l_abcd1234ef",
+        when: "customer asks for a large size",
+        lesson: "Say all arrangements are medium.",
+        example: "All our arrangements are medium.",
+        createdAt: "2026-12-24T00:00:00.000Z"
+      }],
+      seen: [],
+      lastRunAt: "",
+      lastAdded: []
+    }));
+    await req(port, "POST", "/webhook", recentPayload("97455551818", "hello-learn", {
+      type: "text",
+      text: { body: "Hello" }
+    }, now));
+    sent.length = 0;
+    await req(port, "POST", "/webhook", recentPayload("97455551818", "size-learn", {
+      type: "text",
+      text: { body: "You have large size?" }
+    }, now + 1000));
+    const bodies = sent.filter((item) => item && item.text).map((item) => item.text.body);
+    assert.equal(bodies.some((text) => /All our arrangements are medium/.test(text)), true);
+    assert.equal(prompts.some((item) => /Learned lessons from staff replies/.test(item)), true);
+    assert.equal(bodies.some((text) => /pay\.example|checkout\?order_id=/.test(text)), false);
+  });
+});

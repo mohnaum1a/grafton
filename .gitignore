@@ -1,5 +1,6 @@
 # Webhook storage and local secrets. Do not commit these.
 webhook-data/
+bot-lessons.json
 .webhook-verify-token
 .env
 .env.*

@@ -1040,6 +1040,54 @@
   }
   const shadowEnabled = $("shadowEnabled");
   if (shadowEnabled) shadowEnabled.addEventListener("change", () => saveShadow({ enabled: shadowEnabled.checked }));
+  async function loadLessons() {
+    const box = $("lessonsBox");
+    const list = $("lessonsList");
+    if (!box || !list) return;
+    const owner = me && me.role === "owner";
+    box.hidden = !owner;
+    if (!owner) return;
+    try {
+      const r = await fetch("/api/lessons", { cache: "no-store", credentials: "same-origin" });
+      if (!r.ok) return;
+      const data = await r.json();
+      const lessons = Array.isArray(data.lessons) ? data.lessons : [];
+      list.innerHTML = lessons.map((item) => (
+        "<li><div>" + esc(item.lesson || "") + "</div><div class=\"sub\">" + esc(item.example || "") +
+        "</div><div class=\"lesson-actions\"><button class=\"ghost small\" type=\"button\" data-lesson=\"" +
+        esc(item.id || "") + "\">Remove</button></div></li>"
+      )).join("") || "<li class=\"sub\">No lessons yet.</li>";
+    } catch (err) {}
+  }
+  const learnBtn = $("learnBtn");
+  if (learnBtn) learnBtn.addEventListener("click", async () => {
+    learnBtn.disabled = true;
+    try {
+      await fetch("/api/lessons/learn", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      await loadLessons();
+    } finally {
+      learnBtn.disabled = false;
+    }
+  });
+  const lessonsList = $("lessonsList");
+  if (lessonsList) lessonsList.addEventListener("click", async (e) => {
+    const id = e.target && e.target.dataset ? e.target.dataset.lesson : "";
+    if (!id) return;
+    await fetch("/api/lessons/remove", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    await loadLessons();
+  });
   $("resetBtn").addEventListener("click", () => {
     chats = structuredClone(window.SAMPLE_CHATS);
     if (typeof selected !== "string") {
@@ -1081,6 +1129,7 @@
       const changed = text !== lastPayload || configured !== sendingConfigured;
       sendingConfigured = configured;
       if (data.me && typeof data.me.name === "string") me = { id: data.me.id, name: data.me.name, role: data.me.role };
+      loadLessons();
       if (Array.isArray(data.staff)) {
         staffList = data.staff.filter((member) => member && typeof member.id === "string" && typeof member.name === "string");
       }
