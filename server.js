@@ -51,6 +51,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const bot = require("./bot");
+const learn = require("./learn");
 
 const port = Number(process.argv[2] || process.env.PORT || 8765);
 const publicRoot = path.join(__dirname, "public");
@@ -272,13 +273,13 @@ function createServer(options = {}) {
       handleLogout(req, res);
       return;
     }
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/reply-document" || page === "/api/reply-video" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || isMediaApiPath(page)) {
+    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/reply-document" || page === "/api/reply-video" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || page === "/api/lessons" || page === "/api/lessons/learn" || page === "/api/lessons/remove" || isMediaApiPath(page)) {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
       }
     }
-    if ((page === "/api/shadow" || page === "/api/shadow-export") && (!currentActor(req) || currentActor(req).role !== "owner")) {
+    if ((page === "/api/shadow" || page === "/api/shadow-export" || page === "/api/lessons" || page === "/api/lessons/learn" || page === "/api/lessons/remove") && (!currentActor(req) || currentActor(req).role !== "owner")) {
       writeJson(res, 403, { error: "forbidden" });
       return;
     }
@@ -316,6 +317,18 @@ function createServer(options = {}) {
     }
     if (page === "/api/shadow-export") {
       handleShadowExport(req, res, url);
+      return;
+    }
+    if (page === "/api/lessons") {
+      handleLessons(req, res);
+      return;
+    }
+    if (page === "/api/lessons/learn") {
+      handleLessonLearn(req, res, url);
+      return;
+    }
+    if (page === "/api/lessons/remove") {
+      handleLessonRemove(req, res);
       return;
     }
     if (page === "/api/chat") {
@@ -1187,6 +1200,112 @@ function createServer(options = {}) {
     }
   }
 
+  function currentLessons() {
+    return learn.loadStore(dataDir).lessons;
+  }
+
+  function currentLessonBlock() {
+    return learn.lessonPromptBlock(currentLessons());
+  }
+
+  function handleLessons(req, res) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    try {
+      const store = learn.loadStore(dataDir);
+      writeJson(res, 200, {
+        lessons: learn.publicLessons(store),
+        lastRunAt: store.lastRunAt || "",
+        lastAdded: store.lastAdded || []
+      });
+    } catch (err) {
+      writeJson(res, 500, { error: "store_failed" });
+    }
+  }
+
+  function handleLessonLearn(req, res, url) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
+      let sinceRaw = url.searchParams.get("since") || "";
+      if (raw && raw.trim()) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.since === "string" && parsed.since) sinceRaw = parsed.since;
+        } catch (err) {
+          writeJson(res, 400, { error: "invalid_learn" });
+          return;
+        }
+      }
+      const sinceMs = sinceRaw ? Date.parse(sinceRaw) : 0;
+      if (sinceRaw && !Number.isFinite(sinceMs)) {
+        writeJson(res, 400, { error: "invalid_since" });
+        return;
+      }
+      runOwnerLearning(sinceMs).then((result) => {
+        writeJson(res, result.ok ? 200 : (result.error === "openai_unavailable" ? 503 : 500), result);
+      }).catch(() => {
+        writeJson(res, 500, { error: "learn_failed" });
+      });
+    });
+  }
+
+  function handleLessonRemove(req, res) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    readLimitedBody(req, res, MAX_REPLY_BODY, (raw) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        writeJson(res, 400, { error: "invalid_lesson" });
+        return;
+      }
+      const id = parsed && typeof parsed.id === "string" ? parsed.id : "";
+      if (!/^l_[a-f0-9]{8,32}$/.test(id)) {
+        writeJson(res, 400, { error: "invalid_lesson" });
+        return;
+      }
+      try {
+        const result = learn.removeLesson(dataDir, id);
+        writeJson(res, result.ok ? 200 : 404, result);
+      } catch (err) {
+        writeJson(res, 500, { error: "store_failed" });
+      }
+    });
+  }
+
+  async function runOwnerLearning(sinceMs) {
+    const key = configuredOpenAIKey();
+    if (!key) {
+      return { ok: false, error: "openai_unavailable", added: [], lessons: learn.publicLessons(learn.loadStore(dataDir)), considered: 0 };
+    }
+    return learn.runLearningPass({
+      dataDir,
+      rows: shadowRows(sinceMs),
+      sinceMs,
+      nowMs: nowMs(),
+      askLessons: async (cases) => {
+        const payload = learn.buildLearnRequest(cases, configuredModel());
+        if (JSON.stringify(payload).indexOf(key) !== -1) throw new Error("model_error");
+        const result = await withTimeout(deliverOpenAI(key, payload), 20000);
+        if (!result || typeof result.status !== "number" || result.status < 200 || result.status >= 300) {
+          throw new Error("model_error");
+        }
+        return bot.completionText(result.body);
+      }
+    });
+  }
+
   function shadowRows(sinceMs) {
     const state = loadState();
     const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir);
@@ -1649,7 +1768,8 @@ function createServer(options = {}) {
             catalog: input.catalog,
             transcript,
             image,
-            imageMissing: input.imageMissing
+            imageMissing: input.imageMissing,
+            lessonBlock: currentLessonBlock()
           });
         } catch (err) {
           input.model = null;
@@ -2141,12 +2261,14 @@ function createServer(options = {}) {
       return fallback;
     }
     try {
+      const lessons = currentLessons();
       const payload = bot.buildWordingRequest({
         model: configuredModel(),
         transcript,
         template,
         catalog,
-        now
+        now,
+        lessonBlock: learn.lessonPromptBlock(lessons)
       });
       const result = await withTimeout(deliverOpenAI(configuredOpenAIKey(), payload), 8000);
       if (!result || result.status < 200 || result.status >= 300) {
@@ -2154,7 +2276,8 @@ function createServer(options = {}) {
         return fallback;
       }
       const messages = bot.parseWordingMessages(bot.completionText(result.body));
-      const check = bot.validateWording(messages, { template, catalog, now, transcript });
+      const lessonWording = learn.wordingFollowsLesson(messages, { lessons, transcript, template });
+      const check = bot.validateWording(messages, { template, catalog, now, transcript, lessonWording });
       if (!check.ok) {
         console.error("bot wording fallback: " + check.reason);
         return fallback;

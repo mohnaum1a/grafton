@@ -1344,9 +1344,10 @@ function buildModelRequest(input) {
     return who + ": " + redactForModel(item && item.text);
   });
   const catalogLines = catalog.map((product) => "- " + formatProduct(product) + " " + (product.url || ""));
+  const lessonBlock = typeof input.lessonBlock === "string" ? input.lessonBlock.trim() : "";
   const messages = [{
     role: "system",
-    content: SYSTEM_PROMPT + "\n\nCatalog:\n" + (catalogLines.join("\n") || "- none loaded")
+    content: SYSTEM_PROMPT + "\n\nCatalog:\n" + (catalogLines.join("\n") || "- none loaded") + (lessonBlock ? "\n\n" + lessonBlock : "")
   }];
   let prologue = (lines.join("\n") || "Customer: (empty)") + "\n\nReply as JSON only.";
   if (input.imageMissing) {
@@ -1472,13 +1473,14 @@ function buildWordingRequest(input) {
       ? "Shop is closed. Mention it only as the required meaning says."
       : "The customer was already told the shop is closed. Do not say we are closed. Do not mention 10 AM. Answer their question directly.")
     : "Shop is open. Coming delivery: today.";
+  const lessonBlock = typeof input.lessonBlock === "string" ? input.lessonBlock.trim() : "";
   return {
     model: validModel(input.model),
     response_format: { type: "json_object" },
     messages: [
       {
         role: "system",
-        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". " + hours + "\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none")
+        content: WORDING_PROMPT + "\n\nQatar time hour: " + qatarHour(now) + ". " + hours + "\nWebsite: " + WEBSITE_URL + "\nCatalog:\n" + (facts || "- none") + (lessonBlock ? "\n\n" + lessonBlock : "")
       },
       {
         role: "user",
@@ -1641,7 +1643,9 @@ function validateWording(messages, spec) {
     if (contradictsHours(text, template, now)) return { ok: false, reason: "validation_closed" };
     clean.push(text);
   }
-  if (!conveysStep(template, clean.join("\n"))) return { ok: false, reason: "validation_step" };
+  if (!conveysStep(template, clean.join("\n"))) {
+    if (!(spec && spec.lessonWording === true)) return { ok: false, reason: "validation_step" };
+  }
   const orderReason = paymentBubbleOrder(clean, template);
   if (orderReason) return { ok: false, reason: orderReason };
   return { ok: true, messages: clean };
