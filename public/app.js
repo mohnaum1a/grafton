@@ -13,6 +13,8 @@
   let pendingPhoto = null;
   let pendingPdf = null;
   let pendingVideo = null;
+  let attachMenuOpen = false;
+  let payPopoverOpen = false;
   let focusAfter = null;
   let me = null;
   let staffList = [];
@@ -296,28 +298,64 @@
     const off = opts.enabled === false ? " disabled" : "";
     const highlight = opts.highlight ? " highlight" : "";
     const replyErr = opts.replyError ? '<div class="err" id="replyErr"></div>' : "";
+    const lang = opts.replyLang === "ar" ? "ar" : "en";
+    const langToggle = opts.langToggle
+      ? '<div class="lang-row"><span class="lang-label">Reply language</span><div class="seg" role="group" aria-label="Reply language">' +
+        '<button type="button" class="lang' + (lang === "en" ? " on" : "") + '" data-reply-lang="en"' + off + ">English</button>" +
+        '<button type="button" class="lang' + (lang === "ar" ? " on" : "") + '" data-reply-lang="ar"' + off + ">Qatari Arabic</button></div></div>"
+      : "";
+    const translateHint = opts.langToggle
+      ? '<div class="translate-hint" id="translateHint"' + (lang === "ar" ? "" : " hidden") + ">This reply will be translated to Qatari Arabic on Send.</div>"
+      : "";
     const attach = opts.attach
-      ? '<div class="attach-row"><input id="photoInput" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden aria-label="Choose a photo"><button type="button" class="ghost small" id="attachPhoto"' + off + ">Attach photo</button><span class=\"hint\">JPEG, PNG, or WebP up to 5 MB</span></div>" +
-        '<div class="attach-row"><input id="pdfInput" type="file" accept="application/pdf,.pdf" hidden aria-label="Choose a PDF"><button type="button" class="ghost small" id="attachPdf"' + off + ">Attach PDF</button><span class=\"hint\">PDF up to 100 MB</span></div>" +
-        '<div class="attach-row"><input id="videoInput" type="file" accept="video/mp4,video/3gpp,.mp4,.3gp" hidden aria-label="Choose a video"><button type="button" class="ghost small" id="attachVideo"' + off + ">Attach video</button><span class=\"hint\">MP4 or 3GP up to 16 MB</span></div>" +
-        '<div id="photoPreview" class="photo-preview" hidden><img id="photoPreviewImg" alt="Selected photo"><div class="photo-preview-meta"><span id="photoPreviewName"></span><button type="button" class="ghost small" id="removePhoto">Remove</button></div></div>' +
+      ? '<div class="attach-wrap">' +
+        '<input id="photoInput" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden aria-label="Choose a photo">' +
+        '<input id="pdfInput" type="file" accept="application/pdf,.pdf" hidden aria-label="Choose a PDF">' +
+        '<input id="videoInput" type="file" accept="video/mp4,video/3gpp,.mp4,.3gp" hidden aria-label="Choose a video">' +
+        '<button type="button" class="ghost icon-btn" id="attachMenuBtn"' + off + ' aria-haspopup="menu" aria-expanded="' + (attachMenuOpen ? "true" : "false") + '" aria-controls="attachMenu" aria-label="Attach a file" title="Attach a file">' +
+        '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M16.5 6.5v10.25a4.25 4.25 0 1 1-8.5 0V6.75a2.75 2.75 0 0 1 5.5 0v9.5a1.25 1.25 0 1 1-2.5 0V8h-1.5v8.25a2.75 2.75 0 1 0 5.5 0v-9.5a4.25 4.25 0 1 0-8.5 0v10a5.75 5.75 0 1 0 11.5 0V6.5H16.5z"/></svg>' +
+        "</button>" +
+        '<div id="attachMenu" class="attach-menu" role="menu"' + (attachMenuOpen ? "" : " hidden") + ">" +
+        '<button type="button" class="attach-option" id="attachPhoto"' + off + ' role="menuitem">Attach photo<span class="hint">JPEG, PNG, or WebP up to 5 MB</span></button>' +
+        '<button type="button" class="attach-option" id="attachPdf"' + off + ' role="menuitem">Attach PDF<span class="hint">PDF up to 100 MB</span></button>' +
+        '<button type="button" class="attach-option" id="attachVideo"' + off + ' role="menuitem">Attach video<span class="hint">MP4 or 3GP up to 16 MB</span></button>' +
+        "</div></div>"
+      : "";
+    const previews = opts.attach
+      ? '<div id="photoPreview" class="photo-preview" hidden><img id="photoPreviewImg" alt="Selected photo"><div class="photo-preview-meta"><span id="photoPreviewName"></span><button type="button" class="ghost small" id="removePhoto">Remove</button></div></div>' +
         '<div id="pdfPreview" class="pdf-preview" hidden><div class="pdf-preview-meta"><span id="pdfPreviewName"></span><button type="button" class="ghost small" id="removePdf">Remove</button></div></div>' +
         '<div id="videoPreview" class="video-preview" hidden><video id="videoPreviewPlayer" class="video-preview-player" controls muted preload="metadata"></video><div class="video-preview-meta"><span id="videoPreviewName"></span><button type="button" class="ghost small" id="removeVideo">Remove</button></div></div>'
       : "";
     const placeholder = opts.attach
       ? "Type a reply, or a caption for a photo, PDF, or video (Enter to send, Shift+Enter for a new line)"
       : "Type a reply (Enter to send, Shift+Enter for a new line)";
-    const lang = opts.replyLang === "ar" ? "ar" : "en";
-    const langToggle = opts.langToggle
-      ? '<div class="lang-row"><span class="lang-label">Reply language</span><div class="seg" role="group" aria-label="Reply language">' +
-        '<button type="button" class="lang' + (lang === "en" ? " on" : "") + '" data-reply-lang="en"' + off + ">English</button>" +
-        '<button type="button" class="lang' + (lang === "ar" ? " on" : "") + '" data-reply-lang="ar"' + off + ">Qatari Arabic</button></div></div>" +
-        (lang === "ar" ? '<div class="translate-hint" id="translateHint">This reply will be translated to Qatari Arabic on Send.</div>' : "")
-      : "";
     return '<div class="composer">' +
-      '<div class="pay-box' + highlight + '"><label for="payUrl">Send manual payment link</label>' +
-      '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link, e.g. https://example.com/pay/sample"' + off + '><button class="green" id="sendPay"' + off + ">Send payment link</button></div><div class=\"err\" id=\"payErr\"></div></div>" +
-      "<div>" + attach + langToggle + "<label for=\"reply\">Reply" + (me && me.name ? " as " + esc(me.name) : "") + "</label><div class=\"line\"><textarea id=\"reply\" placeholder=\"" + placeholder + "\"" + off + "></textarea><button class=\"primary\" id=\"sendReply\"" + off + ">Send</button></div>" + replyErr + "</div></div>";
+      previews + translateHint +
+      '<label for="reply">Reply' + (me && me.name ? " as " + esc(me.name) : "") + "</label>" +
+      '<textarea id="reply" rows="4" placeholder="' + placeholder + '"' + off + "></textarea>" +
+      '<div class="composer-bar">' + attach +
+      '<div class="pay-wrap"><button type="button" class="ghost small' + highlight + '" id="payToggle"' + off + ' aria-expanded="' + (payPopoverOpen ? "true" : "false") + '" aria-controls="payBox">Payment link</button>' +
+      '<div id="payBox" class="pay-box' + highlight + '"' + (payPopoverOpen ? "" : " hidden") + '><label for="payUrl">Send manual payment link</label>' +
+      '<div class="line"><input id="payUrl" type="url" placeholder="Paste payment link"' + off + '><button class="green" id="sendPay"' + off + ">Send payment link</button></div><div class=\"err\" id=\"payErr\"></div></div></div>" +
+      langToggle +
+      '<button class="primary" id="sendReply"' + off + ">Send</button></div>" + replyErr + "</div>";
+  }
+
+  function paintComposerMenus() {
+    const menu = $("attachMenu");
+    const attachBtn = $("attachMenuBtn");
+    if (menu) menu.hidden = !attachMenuOpen;
+    if (attachBtn) attachBtn.setAttribute("aria-expanded", attachMenuOpen ? "true" : "false");
+    const box = $("payBox");
+    const payBtn = $("payToggle");
+    if (box) box.hidden = !payPopoverOpen;
+    if (payBtn) payBtn.setAttribute("aria-expanded", payPopoverOpen ? "true" : "false");
+  }
+
+  function closeComposerMenus() {
+    attachMenuOpen = false;
+    payPopoverOpen = false;
+    paintComposerMenus();
   }
 
   function translatedCaption(m, caption, prefix) {
@@ -375,9 +413,8 @@
   function renderWhatsApp(c, el) {
     const human = modeOf(c) === "human";
     const via = sendingConfigured ? " · replies send from +974 3348 9933" : " · received message";
-    let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge wa">WhatsApp</span> <span class="badge ' + (human ? "human" : "bot") + '">' + (human ? "Human" : "Bot") + "</span></h2>" +
-      '<div class="phone">' + esc(c.phone) + via + "</div></div>" + modeControls(human) + "</div>";
-    html += metaHtml(c);
+    let html = '<div class="t-head"><div class="t-head-main"><div class="t-title"><h2>' + esc(c.name) + ' <span class="badge wa">WhatsApp</span> <span class="badge ' + (human ? "human" : "bot") + '">' + (human ? "Human" : "Bot") + "</span></h2>" +
+      '<div class="phone">' + esc(c.phone) + via + "</div></div>" + modeControls(human) + '</div><div class="t-tools">' + metaHtml(c) + "</div></div>";
     if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as ' + esc(me && me.name ? me.name : "a human") + ".</div>";
     else html += '<div class="alert info">The bot is set for this chat. It can reply to a new customer message. It does not send a payment link. Switch to Human to reply or to send the payment link yourself. Handing a chat back to Bot does not send a WhatsApp message.</div>';
     html += '<div class="msgs" id="msgs">' + c.messages.map((m) => messageHtml(c, m)).join("") + suggestionHtml(c) + "</div>";
@@ -393,6 +430,7 @@
     paintPhotoPreview();
     paintPdfPreview();
     paintVideoPreview();
+    paintComposerMenus();
     const ms = $("msgs");
     ms.scrollTop = ms.scrollHeight;
   }
@@ -420,7 +458,7 @@
     if (!c) { el.innerHTML = '<div class="empty">Select a conversation</div>'; return; }
     if (c.source === "whatsapp") { renderWhatsApp(c, el); return; }
     const human = c.mode === "human";
-    let html = '<div class="t-head"><div><h2>' + esc(c.name) + ' <span class="badge ' + c.mode + '">' + (human ? "Human" : "Bot") + "</span></h2><div class=\"phone\">" + esc(c.phone) + " · sample customer</div></div>" +
+    let html = '<div class="t-head"><div class="t-title"><h2>' + esc(c.name) + ' <span class="badge ' + c.mode + '">' + (human ? "Human" : "Bot") + "</span></h2><div class=\"phone\">" + esc(c.phone) + " · sample customer</div></div>" +
       modeControls(human) + "</div>";
     if (needsHuman(c)) html += '<div class="alert">⚠ Payment stage: agent to send link' + (human ? "" : " — switch to Human to reply (the bot is paused in this chat once you take over)") + "</div>";
     else if (human) html += '<div class="alert info">Bot is paused for this chat. You are replying as a human.</div>';
@@ -431,6 +469,7 @@
       html += composerHtml({ highlight: needsHuman(c) });
     }
     el.innerHTML = html;
+    paintComposerMenus();
     const ms = $("msgs"); ms.scrollTop = ms.scrollHeight;
   }
 
@@ -467,7 +506,9 @@
     const v = $("payUrl").value.trim();
     if (!/^https?:\/\/\S+\.\S+/i.test(v)) { $("payErr").textContent = "Enter a valid link starting with http:// or https://"; return; }
     push(c, "agent", v, { link: true });
-    c.paymentSent = true; save(); render();
+    c.paymentSent = true;
+    payPopoverOpen = false;
+    save(); render();
   }
 
   function selectChat(id) {
@@ -476,6 +517,8 @@
       clearPendingPhoto();
       clearPendingPdf();
       clearPendingVideo();
+      attachMenuOpen = false;
+      payPopoverOpen = false;
     }
     selected = next;
     const c = byId(selected);
@@ -562,7 +605,8 @@
       }
       const keepReply = link && $("reply") ? $("reply").value : "";
       const keepPay = !link && $("payUrl") ? $("payUrl").value : "";
-      focusAfter = link ? "payUrl" : "reply";
+      if (link) payPopoverOpen = false;
+      focusAfter = link ? "reply" : "reply";
       await refreshReceived(true);
       if (keepReply && $("reply")) $("reply").value = keepReply;
       if (keepPay && $("payUrl")) $("payUrl").value = keepPay;
@@ -629,6 +673,8 @@
       caption: $("reply") ? $("reply").value : ""
     };
     showSendError("replyErr", "");
+    attachMenuOpen = false;
+    paintComposerMenus();
     paintPhotoPreview();
   }
   function readFileBase64(file) {
@@ -735,6 +781,8 @@
       caption: $("reply") ? $("reply").value : ""
     };
     showSendError("replyErr", "");
+    attachMenuOpen = false;
+    paintComposerMenus();
     paintPdfPreview();
   }
   async function deliverWhatsAppPdf(c, pdf, caption) {
@@ -840,6 +888,8 @@
       caption: $("reply") ? $("reply").value : ""
     };
     showSendError("replyErr", "");
+    attachMenuOpen = false;
+    paintComposerMenus();
     paintVideoPreview();
   }
   async function deliverWhatsAppVideo(c, clip, caption) {
@@ -934,26 +984,38 @@
     const t = e.target;
     if (t.id === "backToList") {
       selected = null;
+      attachMenuOpen = false;
+      payPopoverOpen = false;
       history.replaceState(null, "", "#");
       render();
       return;
     }
     const c = byId(selected); if (!c) return;
+    const langBtn = t.closest ? t.closest("[data-reply-lang]") : (t.dataset && t.dataset.replyLang ? t : null);
     if (c.source === "whatsapp") {
       if (t.dataset.mode) updateChat(c, { mode: t.dataset.mode });
-      else if (t.dataset.replyLang) updateChat(c, { replyLang: t.dataset.replyLang });
       else if (t.id === "handBack") updateChat(c, { mode: "bot" });
+      else if (langBtn && langBtn.dataset.replyLang) updateChat(c, { replyLang: langBtn.dataset.replyLang });
       else if (t.id === "sendReply") sendWhatsAppReply(c);
       else if (t.id === "sendPay") sendWhatsAppPay(c);
-      else if (t.id === "attachPhoto") {
+      else if (t.id === "attachMenuBtn" || (t.closest && t.closest("#attachMenuBtn"))) {
+        attachMenuOpen = !attachMenuOpen;
+        if (attachMenuOpen) payPopoverOpen = false;
+        paintComposerMenus();
+      } else if (t.id === "payToggle") {
+        payPopoverOpen = !payPopoverOpen;
+        if (payPopoverOpen) attachMenuOpen = false;
+        paintComposerMenus();
+        if (payPopoverOpen && $("payUrl")) $("payUrl").focus();
+      } else if (t.id === "attachPhoto" || (t.closest && t.closest("#attachPhoto"))) {
         const input = $("photoInput");
         if (input && !input.disabled) input.click();
       } else if (t.id === "removePhoto") clearPendingPhoto();
-      else if (t.id === "attachPdf") {
+      else if (t.id === "attachPdf" || (t.closest && t.closest("#attachPdf"))) {
         const input = $("pdfInput");
         if (input && !input.disabled) input.click();
       } else if (t.id === "removePdf") clearPendingPdf();
-      else if (t.id === "attachVideo") {
+      else if (t.id === "attachVideo" || (t.closest && t.closest("#attachVideo"))) {
         const input = $("videoInput");
         if (input && !input.disabled) input.click();
       } else if (t.id === "removeVideo") clearPendingVideo();
@@ -967,6 +1029,11 @@
     }
     if (t.dataset.mode) setMode(c, t.dataset.mode);
     else if (t.id === "handBack") setMode(c, "bot");
+    else if (t.id === "payToggle") {
+      payPopoverOpen = !payPopoverOpen;
+      paintComposerMenus();
+      if (payPopoverOpen && $("payUrl")) $("payUrl").focus();
+    }
     else if (t.id === "sendReply") sendReply(c);
     else if (t.id === "sendPay") sendPay(c);
   });
@@ -1003,13 +1070,20 @@
         const value = e.target.value.trim();
         if (value) updateChat(c, { addLabel: value });
       }
+      if (e.key === "Escape") { closeComposerMenus(); return; }
       if (modeOf(c) !== "human" || !sendingConfigured) return;
       if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendWhatsAppReply(c); }
       if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendWhatsAppPay(c); }
       return;
     }
+    if (e.key === "Escape") { closeComposerMenus(); return; }
     if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendReply(c); }
     if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendPay(c); }
+  });
+  document.addEventListener("click", (e) => {
+    if (!attachMenuOpen && !payPopoverOpen) return;
+    if (e.target && e.target.closest && (e.target.closest(".attach-wrap") || e.target.closest(".pay-wrap"))) return;
+    closeComposerMenus();
   });
   $("filters").addEventListener("click", (e) => {
     if (!e.target.dataset.f) return;
@@ -1100,6 +1174,7 @@
   window.addEventListener("hashchange", () => { selected = parseSelected(); render(); });
 
   function threadBusy() {
+    if (attachMenuOpen || payPopoverOpen) return true;
     const playing = document.querySelector("#thread audio.voice");
     if (playing && !playing.paused && !playing.ended) return true;
     const clip = document.querySelector("#thread video.clip");

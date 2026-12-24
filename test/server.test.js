@@ -722,6 +722,39 @@ test("the inbox page shows a WhatsApp reply composer and the unconfigured messag
   });
 });
 
+test("the inbox composer keeps attach, language, and payment controls beside Send", async () => {
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /id="attachMenuBtn"/);
+    assert.match(js, /id="attachMenu"/);
+    assert.match(js, /Attach photo/);
+    assert.match(js, /Attach PDF/);
+    assert.match(js, /Attach video/);
+    assert.match(js, /JPEG, PNG, or WebP up to 5 MB/);
+    assert.match(js, /PDF up to 100 MB/);
+    assert.match(js, /MP4 or 3GP up to 16 MB/);
+    assert.match(js, /id="payToggle"/);
+    assert.match(js, /id="payBox"/);
+    assert.match(js, /Send manual payment link/);
+    assert.match(js, /Send payment link/);
+    assert.match(js, /composer-bar/);
+    assert.match(js, /rows="4"/);
+    assert.match(js, /t-tools/);
+    assert.match(js, /t-head-main/);
+    assert.match(js, /modeControls\(human\) \+ '<\/div><div class="t-tools">' \+ metaHtml\(c\)/);
+    assert.match(js, /Assigned to/);
+    assert.match(js, /Add label/);
+    assert.match(js, /Reply language/);
+    assert.doesNotMatch(js, /class="attach-row"/);
+    assert.match(css, /\.composer textarea\{resize:none;min-height:96px;height:104px/);
+    assert.match(css, /\.attach-menu\[hidden\]\{display:none\}/);
+    assert.match(css, /\.pay-box\[hidden\]\{display:none\}/);
+    assert.match(css, /\.t-tools\{/);
+    assert.match(css, /\.composer-bar\{/);
+  });
+});
+
 test("the HTTP client posts a text message to a local stand-in for the Cloud API", async () => {
   const calls = [];
   const mock = http.createServer((req, res) => {
