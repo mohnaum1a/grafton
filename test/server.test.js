@@ -374,7 +374,10 @@ test("stored messages require the inbox password and public pages do not", async
     const page = await req(port, "GET", "/", null, await session(port, "staff", "test-only-inbox-password"));
     assert.equal(page.status, 200);
     assert.match(page.headers["content-type"], /text\/html/);
-    assert.match(page.body.toString("utf8"), /requires the inbox password/);
+    assert.match(page.body.toString("utf8"), /Grafton Flowers/);
+    assert.match(page.body.toString("utf8"), /Team inbox/);
+    assert.doesNotMatch(page.body.toString("utf8"), /Sample chats are placeholders/);
+    assert.doesNotMatch(page.body.toString("utf8"), /sample-banner/);
     assert.doesNotMatch(page.body.toString("utf8"), /no login/i);
 
     const listed = await req(port, "GET", "/api/messages", null, await session(port, "someone", "test-only-inbox-password"));
@@ -716,9 +719,10 @@ test("the inbox page shows a WhatsApp reply composer and the unconfigured messag
   await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
     const page = await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD));
     assert.equal(page.status, 200);
-    assert.match(page.body.toString("utf8"), /requires the inbox password/);
-    assert.match(page.body.toString("utf8"), /A reply in a WhatsApp chat is sent from that number/);
-    assert.match(page.body.toString("utf8"), /\+974 3348 9933/);
+    assert.match(page.body.toString("utf8"), /Grafton Flowers/);
+    assert.match(page.body.toString("utf8"), /Team inbox/);
+    assert.doesNotMatch(page.body.toString("utf8"), /Sample chats are placeholders/);
+    assert.doesNotMatch(page.body.toString("utf8"), /sample-banner/);
   });
 });
 
@@ -752,6 +756,28 @@ test("the inbox composer keeps attach, language, and payment controls beside Sen
     assert.match(css, /\.pay-box\[hidden\]\{display:none\}/);
     assert.match(css, /\.t-tools\{/);
     assert.match(css, /\.composer-bar\{/);
+  });
+});
+
+test("the inbox has no sample placeholder banner and uses a green Grafton theme", async () => {
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const page = (await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8");
+    const login = (await req(port, "GET", "/login")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.doesNotMatch(page, /Sample chats are placeholders/);
+    assert.doesNotMatch(page, /sample-banner/);
+    assert.match(page, /class="app"/);
+    assert.match(page, /Grafton Flowers/);
+    assert.match(login, /class="login-page"/);
+    assert.match(login, /Grafton Flowers/);
+    assert.doesNotMatch(css, /\.sample-banner/);
+    assert.doesNotMatch(css, /#7a1f3d/);
+    assert.match(css, /\.side-head\{[^}]*background:#166534/);
+    assert.match(css, /\.filters button\.active\{background:#166534/);
+    assert.match(css, /\.chat-item\.selected\{background:#d8f0e1;border-left-color:#166534\}/);
+    assert.match(css, /button\.primary\{background:#166534/);
+    assert.match(css, /\.login-card h1\{[^}]*color:#166534/);
+    assert.match(css, /\.composer textarea\{resize:none;min-height:96px;height:104px/);
   });
 });
 
@@ -1302,7 +1328,9 @@ test("the inbox page exposes staff, assignment, labels, and the bot switch", asy
     const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
     const readme = fs.readFileSync(path.join(__dirname, "../README.md"), "utf8");
     const example = fs.readFileSync(path.join(__dirname, "../.env.example"), "utf8");
-    assert.match(page, /requires the inbox password/);
+    assert.match(page, /Grafton Flowers/);
+    assert.match(page, /Team inbox/);
+    assert.doesNotMatch(page, /Sample chats are placeholders/);
     assert.match(page, /Product question/);
     assert.match(page, /Order help/);
     assert.match(page, /Payment/);
@@ -3269,7 +3297,8 @@ test("photos stay in the chat for shadow mode and bot mode and still mark the ch
     assert.equal(pausedChat.mode, "human");
     assert.ok(pausedChat.messages.some((item) => item.image && item.image.caption === "Another bouquet"));
     const page = (await req(port, "GET", "/", null, staff)).body.toString("utf8");
-    assert.match(page, /Sample chats are placeholders/);
+    assert.doesNotMatch(page, /Sample chats are placeholders/);
+    assert.doesNotMatch(page, /sample-banner/);
   });
 });
 
