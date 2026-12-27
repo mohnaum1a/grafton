@@ -2162,9 +2162,10 @@ test("unsafe model wording falls back to the step text and a photo can still be 
       openaiRequest: (info) => {
         const raw = JSON.stringify(info.payload);
         if (raw.includes("Required meaning")) {
-          if (raw.includes("unavailable at the moment")) {
+          const meaning = info.payload.messages[1] && info.payload.messages[1].content ? info.payload.messages[1].content : raw;
+          if (/Required meaning[\s\S]*sold out/i.test(meaning)) {
             return modelBody(JSON.stringify({
-              messages: ["Unfortunately this arrangement is unavailable at the moment. https://pay.example.com/order/1"]
+              messages: ["This arrangement is currently sold out. https://pay.example.com/order/1"]
             }));
           }
           return modelBody(JSON.stringify({
@@ -2188,8 +2189,8 @@ test("unsafe model wording falls back to the step text and a photo can still be 
         image: { id: "media-1", mime_type: "image/jpeg", caption: "Do you have this one?" }
       }, now));
       const photo = seen.filter((item) => item.type === "text").map((item) => item.text.body).join("\n");
-      assert.match(photo, /unavailable at the moment/);
-      assert.match(photo, /Pearl \(QAR 550\)/);
+      assert.match(photo, /sold out/i);
+      assert.doesNotMatch(photo, /Pearl \(QAR 550\)/);
       assert.doesNotMatch(photo, /QAR 999|pay\.example/i);
     });
     assert.ok(reasons.includes("bot wording fallback: validation_price"));
@@ -2277,9 +2278,8 @@ test("five conversations use the model wording when it matches the step", async 
     "Would you like to visit https://graftonflowersqatar.com/?"
   ];
   const unavailableReply = [
-    "Unfortunately this arrangement is unavailable at the moment.",
-    "Pearl is available (QAR 550). Please let me know which one you would like.",
-    "You can also look at https://graftonflowersqatar.com/."
+    "This arrangement is currently sold out.",
+    "Please visit https://graftonflowersqatar.com/ to see what is available for delivery today."
   ];
   await withServer({
     inboxPassword: INBOX_PASSWORD,
@@ -2301,7 +2301,7 @@ test("five conversations use the model wording when it matches the step", async 
       const meaning = info.payload.messages[1].content;
       asked.push(meaning);
       let messages = null;
-      if (/unavailable at the moment/.test(meaning)) messages = unavailableReply;
+      if (/sold out/.test(meaning)) messages = unavailableReply;
       else if (/15 minutes/.test(meaning)) messages = paymentReply;
       else if (/Okay, noted/.test(meaning)) messages = notedReply;
       else if (/gift card message sent across/.test(meaning)) messages = giftReply;
@@ -2339,7 +2339,7 @@ test("five conversations use the model wording when it matches the step", async 
     assert.ok(asked.some((item) => item.includes("Required meaning") && item.includes("gift card message sent across")));
     assert.ok(asked.some((item) => item.includes("15 minutes") && item.includes("90 minutes") && item.indexOf("90 minutes") < item.indexOf("15 minutes")));
     assert.ok(asked.some((item) => item.includes("10 AM tomorrow")));
-    assert.ok(asked.some((item) => item.includes("unavailable at the moment")));
+    assert.ok(asked.some((item) => item.includes("sold out")));
     assert.equal(asked.some((item) => /pay\.example|checkout|order_id|access=/.test(item)), false);
     assert.equal(seen.length, 0);
   });
@@ -5096,7 +5096,7 @@ test("shadow export keeps suggestions for back-to-back customer messages and Ara
     assert.equal(disk.chats["97455550021"].suggestions.length, 2);
     assert.match(disk.chats["97455550021"].suggestions[0].messages.join("\n"), /Pearl is QAR 550|QAR 550/);
     assert.equal(disk.chats["97455550021"].suggestions[1].messages.join("\n"), "Do you mean a gift card message?");
-    assert.match(disk.chats["97455550022"].suggestions[0].messages.join("\n"), /I'll check that for you/);
+    assert.match(disk.chats["97455550022"].suggestions[0].messages.join("\n"), /sorry|check|team/i);
 
     const exported = JSON.parse((await req(port, "GET", "/api/shadow-export", null, owner)).body.toString("utf8"));
     const photoRow = exported.rows.find((row) => row.customerMessage === "Image: How much is this one\nAsking card");

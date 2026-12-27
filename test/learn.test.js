@@ -15,6 +15,13 @@ test("scrubbing removes names, phones, addresses, and order numbers from lessons
   assert.equal(clean.includes("Villa 12"), false);
   assert.equal(clean.includes("Sara"), false);
   assert.match(clean, /\[phone\]|\[name\]|\[order\]|\[address\]/);
+  const ordinary = learn.scrubPii("Please share the Gift card and the Website for this Flower order and Delivery.");
+  assert.match(ordinary, /Gift card/);
+  assert.match(ordinary, /Website/);
+  assert.match(ordinary, /Flower order/);
+  assert.match(ordinary, /Delivery/);
+  assert.equal(ordinary.includes("[name] gift card"), false);
+  assert.equal(ordinary.includes("[name] website"), false);
   const lesson = learn.normalizeLesson({
     when: "customer asks for a large size",
     lesson: "Say all arrangements are medium.",
