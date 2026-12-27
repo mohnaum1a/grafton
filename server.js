@@ -1719,6 +1719,7 @@ function createServer(options = {}) {
       firstReply: !transcript.some((item) => item.from === "agent"),
       order: state.chats[phone] && state.chats[phone].order,
       catalog: [],
+      transcript,
       model: undefined
     };
 
@@ -2277,7 +2278,15 @@ function createServer(options = {}) {
       }
       const messages = bot.parseWordingMessages(bot.completionText(result.body));
       const lessonWording = learn.wordingFollowsLesson(messages, { lessons, transcript, template });
-      const check = bot.validateWording(messages, { template, catalog, now, transcript, lessonWording });
+      const lastCustomer = (Array.isArray(transcript) ? transcript : []).slice().reverse().find((item) => item && item.from === "customer" && item.text);
+      const check = bot.validateWording(messages, {
+        template,
+        catalog,
+        now,
+        transcript,
+        lessonWording,
+        customerText: lastCustomer ? lastCustomer.text : ""
+      });
       if (!check.ok) {
         console.error("bot wording fallback: " + check.reason);
         return fallback;

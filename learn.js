@@ -19,7 +19,10 @@ const FIXED_RULES = [
   "Fixed rules that learned lessons can never override:",
   "Never send a payment link, checkout URL, or order URL. Staff send payment links manually.",
   "Keep product names, QAR prices, links, order numbers, and phone numbers in English exactly as written.",
-  "A complaint, refund, missing order, or delivery problem is handed to staff. Do not keep selling.",
+  "A complaint, refund, cancellation, missing order, or delivery problem is handed to staff. Do not keep selling.",
+  "If the customer says thank you or is closing, reply only with a short welcome. Do not sell.",
+  "If an order is already in progress, do not restart the sales pitch.",
+  "Never say the shop is closed during Asia/Qatar opening hours, 8 AM until 9 PM.",
   "Arabic replies stay fully Arabic, except product names, QAR prices, links, order numbers, and phone numbers, which stay in English as written."
 ].join(" ");
 
@@ -39,6 +42,17 @@ const LEARN_PROMPT = [
 const PRODUCT_ALLOW = new Set([
   "grafton", "qatar", "doha", "whatsapp", "instagram", "pastel", "cruz", "pearl", "melia",
   "savannah", "dover", "qar", "english", "arabic"
+]);
+
+const COMMON_WORDS = new Set([
+  "gift", "card", "website", "flower", "flowers", "order", "orders", "delivery", "deliver",
+  "delivered", "photo", "photos", "picture", "pictures", "price", "prices", "available",
+  "unavailable", "arrangement", "arrangements", "bouquet", "message", "payment", "link",
+  "shop", "store", "today", "tomorrow", "tonight", "morning", "evening", "afternoon",
+  "please", "thank", "thanks", "sorry", "hello", "welcome", "customer", "staff",
+  "recipient", "mobile", "number", "address", "location", "video", "ready", "confirm",
+  "confirmed", "cancel", "complaint", "refund", "standard", "minutes", "hour", "hours",
+  "open", "closed", "visit", "check", "share", "send", "help", "need", "want", "like"
 ]);
 
 function lessonsPath(dataDir) {
@@ -91,14 +105,18 @@ function scrubPii(text) {
   value = value.replace(/\b(?:location|address|deliver(?:y)? to)\s*[:\-]\s*[^\n]+/gi, "[address]");
   value = value.replace(/\b(?:villa|building|street|st\.|apartment|apt\.?|tower|floor|zone|compound)\b[^\n,]{0,40}/gi, "[address]");
   value = value.replace(/\b(?:my name is|i am|i'm|this is)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?/gi, "[name]");
-  value = value.replace(/\b((?:happy birthday|happy anniversary|congratulations|get well soon|for)\s+)([A-Z][a-z]{2,})\b/gi, "$1[name]");
+  value = value.replace(/\b((?:happy birthday|happy anniversary|congratulations|get well soon)\s+)([A-Z][a-z]{2,})\b/gi, "$1[name]");
+  value = value.replace(/\b(for\s+)([A-Z][a-z]{2,})\b/g, (full, prefix, word) => {
+    if (isOrdinaryWord(word)) return full;
+    return prefix + "[name]";
+  });
   value = value.replace(/\b([A-Z][a-z]{2,})(?:\s+[A-Z][a-z]{2,})+\b/g, (full) => {
     const parts = full.split(/\s+/);
-    if (parts.every((part) => PRODUCT_ALLOW.has(part.toLowerCase()))) return full;
+    if (parts.every((part) => isOrdinaryWord(part))) return full;
     return "[name]";
   });
   value = value.replace(/\b[A-Z][a-z]{2,}\b/g, (word, offset) => {
-    if (PRODUCT_ALLOW.has(word.toLowerCase()) || NAME_ALLOW.has(word.toLowerCase())) return word;
+    if (isOrdinaryWord(word)) return word;
     if (offset === 0) return word;
     return "[name]";
   });
@@ -110,6 +128,11 @@ const NAME_ALLOW = new Set([
   "hello", "please", "thank", "thanks", "sorry", "okay", "would", "could", "should",
   "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
 ]);
+
+function isOrdinaryWord(word) {
+  const lower = String(word || "").toLowerCase();
+  return PRODUCT_ALLOW.has(lower) || NAME_ALLOW.has(lower) || COMMON_WORDS.has(lower);
+}
 
 function stillHasPersonalData(text) {
   const value = String(text || "");
@@ -168,6 +191,12 @@ function lessonViolatesFixedRules(lesson) {
   if (/\b(?:do not|don't) hand (?:it |this )?(?:over|to staff)\b/i.test(text)) return true;
   if (/\bhandle (?:the )?(?:complaint|refund|delivery problem) yourself\b/i.test(text)) return true;
   if (/\btranslate (?:the )?(?:product names?|prices?|qar)\b/i.test(text)) return true;
+  if (/\b(?:what would you like to order|would you like to order flowers today)\b/i.test(text) && /\b(?:thank you|thanks|complaint|cancel|existing order)\b/i.test(text)) {
+    return true;
+  }
+  if (/\b(?:we are closed|we're closed|closed at the moment)\b/i.test(text) && /\b(?:during opening|while open|8 AM)\b/i.test(text) === false && /\bopen hours\b/i.test(text)) {
+    return true;
+  }
   return false;
 }
 
@@ -252,7 +281,7 @@ function lessonPromptBlock(lessons) {
   if (!list.length) return "";
   const lines = [
     "Learned lessons from staff replies. Follow a lesson when it applies to this customer message.",
-    "If a lesson conflicts with the required meaning, follow the lesson for that point, then keep any still-needed next step.",
+    "If a lesson conflicts with the fixed rules or the required meaning, follow the fixed rules and the required meaning.",
     "Write one short answer for this moment. Do not stack several different replies.",
     FIXED_RULES
   ];

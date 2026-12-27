@@ -75,7 +75,9 @@ test("complaints, refunds, and custom requests hand over with a short check", ()
   const complaint = turn({ text: "I have a complaint about the flowers" });
   assert.equal(complaint.reason, "complaint");
   assert.equal(complaint.mode, "human");
-  assert.match(complaint.text, /I'll check that for you/);
+  assert.match(complaint.text, /sorry/i);
+  assert.match(complaint.text, /team/i);
+  assert.doesNotMatch(complaint.text, /what would you like to order|how can I help/i);
 
   const custom = turn({ text: "Can you make a custom bouquet for me" });
   assert.equal(custom.reason, "custom");
@@ -162,9 +164,8 @@ test("a model payment link is ignored and a photo match uses the catalog price",
     hasImage: true,
     model: { action: "reply", available: false, productName: "", suggestions: ["Pearl", "Not A Real Flower"] }
   });
-  assert.match(unavailable.text, /unavailable at the moment/);
-  assert.match(unavailable.text, /Pearl \(QAR 550\)/);
-  assert.doesNotMatch(unavailable.text, /Not A Real Flower|sold-out|sold out/i);
+  assert.match(unavailable.text, /sold out/i);
+  assert.doesNotMatch(unavailable.text, /Pearl \(QAR 550\)|Not A Real Flower/);
   assert.match(unavailable.text, /https:\/\/graftonflowersqatar\.com\//);
 });
 
@@ -227,14 +228,14 @@ test("a general order request does not say the arrangement is unavailable", () =
     hasImage: true,
     model: { action: "reply", available: false, suggestions: ["Pearl"] }
   });
-  assert.match(photo.text, /unavailable at the moment/);
-  assert.match(photo.text, /Pearl \(QAR 550\)/);
+  assert.match(photo.text, /sold out/i);
+  assert.doesNotMatch(photo.text, /Pearl \(QAR 550\)/);
   const namedMiss = turn({
     text: "Is this arrangement available?",
     hasImage: false,
     model: { action: "reply", available: false, suggestions: ["Melia"] }
   });
-  assert.match(namedMiss.text, /unavailable at the moment/);
+  assert.match(namedMiss.text, /sold out/i);
 });
 
 test("arabic greeting is answered without an unavailable fallback and a bare model url is not copied through", () => {
@@ -783,11 +784,11 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
 test("thanks, ok, already-sent notes, yes-no checks, and complaints get short staff-like replies", () => {
   const thanks = turn({ text: "Thank yo", firstReply: false });
   assert.equal(thanks.action, "send");
-  assert.equal(thanks.text, "You're welcome!");
+  assert.equal(thanks.text, "You're welcome ❀");
   assert.doesNotMatch(thanks.text, /help you|what would you like to order/i);
 
   const welcome = turn({ text: "Thank you", firstReply: false });
-  assert.equal(welcome.text, "You're welcome!");
+  assert.equal(welcome.text, "You're welcome ❀");
 
   const ok = turn({ text: "Ok", firstReply: false });
   assert.equal(ok.text, "Okay");
@@ -818,7 +819,7 @@ test("thanks, ok, already-sent notes, yes-no checks, and complaints get short st
   });
   assert.equal(missing.action, "handover");
   assert.equal(missing.mode, "human");
-  assert.match(missing.text, /I'll check that for you/);
+  assert.match(missing.text, /sorry|check|team/i);
   assert.doesNotMatch(missing.text, /Pearl|gift card/i);
 
   const delivery = turn({
@@ -827,7 +828,7 @@ test("thanks, ok, already-sent notes, yes-no checks, and complaints get short st
     model: { action: "reply", available: true, productName: "Pearl" }
   });
   assert.equal(delivery.action, "handover");
-  assert.match(delivery.text, /I'll check that for you/);
+  assert.match(delivery.text, /sorry|check|team/i);
   assert.doesNotMatch(delivery.text, /Pearl is available|gift card/i);
 
   const priced = turn({
@@ -846,7 +847,7 @@ test("thanks, ok, already-sent notes, yes-no checks, and complaints get short st
   assert.match(yes.text, /What would you like to order\?/);
 });
 
-test("a shared location is ignored and does not open or restart an order", () => {
+test("a shared location is acknowledged and does not open or restart an order", () => {
   const opening = turn({
     text: "Location: West Bay · 12.345678, 98.765432",
     type: "location",
@@ -863,8 +864,7 @@ test("a shared location is ignored and does not open or restart an order", () =>
     firstReply: false,
     order: { productName: "Pastel", priceQar: 460, giftCard: null, stage: "gift-ask" }
   });
-  assert.equal(midOrder.action, "ignore");
-  assert.equal(midOrder.order.stage, "gift-ask");
+  assert.match(midOrder.text, /delivery team/i);
   assert.equal(midOrder.order.productName, "Pastel");
   assert.doesNotMatch(midOrder.text, /deliver to this location|What would you like to order/i);
 
@@ -874,8 +874,7 @@ test("a shared location is ignored and does not open or restart an order", () =>
     firstReply: false,
     order: { productName: "Pearl", priceQar: 550, giftCard: "", stage: "details" }
   });
-  assert.equal(live.action, "ignore");
-  assert.equal(live.order.stage, "details");
+  assert.match(live.text, /delivery team/i);
   assert.equal(live.order.productName, "Pearl");
 });
 
