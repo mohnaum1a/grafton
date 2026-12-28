@@ -7,6 +7,10 @@
   let selected = parseSelected();
   let filter = "all";
   let labelFilter = "";
+  let searchQuery = "";
+  let filterMenuOpen = false;
+  let ownerModalOpen = false;
+  let shadowOn = false;
   let sendingConfigured = false;
   let replyInFlight = false;
   let chatInFlight = false;
@@ -184,15 +188,28 @@
     return c && c.mode === "human" ? "human" : "bot";
   }
 
+  function matchesSearch(c) {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    const bits = [c.name, c.phone, previewOf(last(c))];
+    (c.messages || []).forEach((m) => {
+      if (!m) return;
+      bits.push(m.text, m.translation, m.originalEnglish);
+    });
+    return bits.map((part) => String(part || "").toLowerCase()).join(" ").indexOf(q) !== -1;
+  }
+
   function inFilter(c) {
-    if (labelFilter) {
-      return c.source === "whatsapp" && Array.isArray(c.labels) && c.labels.indexOf(labelFilter) !== -1;
-    }
+    if (!matchesSearch(c)) return false;
+    if (labelFilter && !(c.source === "whatsapp" && Array.isArray(c.labels) && c.labels.indexOf(labelFilter) !== -1)) return false;
     if (filter === "all") return true;
-    if (filter === "whatsapp") return c.source === "whatsapp";
     if (filter === "needs") return needsHuman(c);
     if (filter === "bot" || filter === "human") return modeOf(c) === filter;
     return false;
+  }
+
+  function activeFilterCount() {
+    return (filter !== "all" ? 1 : 0) + (labelFilter ? 1 : 0);
   }
 
   function renderWho() {
@@ -204,11 +221,44 @@
     }
   }
 
+  function renderOwnerChrome() {
+    const owner = Boolean(me && me.role === "owner");
+    const gear = $("ownerSettingsBtn");
+    const badge = $("shadowBadge");
+    const modal = $("ownerModal");
+    if (gear) {
+      gear.hidden = !owner;
+      gear.setAttribute("aria-expanded", owner && ownerModalOpen ? "true" : "false");
+      const gearLabel = owner && shadowOn ? "Owner settings, shadow mode on" : "Owner settings";
+      gear.setAttribute("aria-label", gearLabel);
+      gear.title = gearLabel;
+    }
+    if (badge) badge.hidden = !(owner && shadowOn);
+    if (!owner && ownerModalOpen) closeOwnerModal();
+    else if (modal) modal.hidden = !(owner && ownerModalOpen);
+  }
+
+  function renderFilterChrome() {
+    const count = activeFilterCount();
+    const btn = $("filterBtn");
+    const clear = $("clearFiltersBtn");
+    const menu = $("filterMenu");
+    if (btn) {
+      btn.textContent = count ? "Filter (" + count + ")" : "Filter";
+      btn.classList.toggle("has-filters", count > 0);
+      btn.setAttribute("aria-expanded", filterMenuOpen ? "true" : "false");
+    }
+    if (clear) clear.hidden = count === 0;
+    if (menu) menu.hidden = !filterMenuOpen;
+    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b.dataset.f === filter));
+    document.querySelectorAll("#labelFilters button").forEach((b) => b.classList.toggle("active", b.dataset.label === labelFilter));
+  }
+
   function renderLabelFilters() {
     const el = $("labelFilters");
     if (!el) return;
     const names = labelCatalog.length ? labelCatalog : STARTER_LABELS;
-    el.innerHTML = names.map((name) =>
+    el.innerHTML = '<div class="filter-label">Label</div>' + names.map((name) =>
       '<button type="button" data-label="' + esc(name) + '"' + (labelFilter === name ? ' class="active"' : "") + ">" + esc(name) + "</button>"
     ).join("");
   }
@@ -236,7 +286,7 @@
         labels.map((name) => '<span class="badge label">' + esc(name) + "</span>").join("") +
         (!wa && needsHuman(c) ? '<span class="badge pay">Payment stage</span>' : "") +
         (unread ? '<span class="unread" title="Unread customer messages">' + esc(unread) + "</span>" : "") + "</div></li>";
-    }).join("") || '<li class="chat-item static">' + (labelFilter ? "No chats with this label." : filter === "whatsapp" ? "No WhatsApp messages received yet." : "No chats in this filter.") + "</li>";
+    }).join("") || '<li class="chat-item static">' + (searchQuery.trim() ? "No chats match this search." : labelFilter ? "No chats with this label." : "No chats in this filter.") + "</li>";
   }
 
   function suggestionHtml(c) {
@@ -476,16 +526,18 @@
   function renderSound() {
     const btn = $("soundBtn");
     if (!btn) return;
-    btn.textContent = soundOn ? "Sound on" : "Sound off";
     btn.setAttribute("aria-pressed", soundOn ? "true" : "false");
     btn.title = soundOn ? "Mute the new-message sound" : "Play a sound for new customer messages";
+    btn.setAttribute("aria-label", btn.title);
   }
 
   function render() {
     document.body.classList.toggle("chat-open", Boolean(byId(selected)));
     renderWho();
     renderSound();
+    renderOwnerChrome();
     renderLabelFilters();
+    renderFilterChrome();
     renderList();
     renderThread();
   }
@@ -1070,37 +1122,84 @@
         const value = e.target.value.trim();
         if (value) updateChat(c, { addLabel: value });
       }
-      if (e.key === "Escape") { closeComposerMenus(); return; }
+      if (e.key === "Escape") { closeComposerMenus(); closeFilterMenu(); closeOwnerModal(); return; }
       if (modeOf(c) !== "human" || !sendingConfigured) return;
       if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendWhatsAppReply(c); }
       if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendWhatsAppPay(c); }
       return;
     }
-    if (e.key === "Escape") { closeComposerMenus(); return; }
+    if (e.key === "Escape") { closeComposerMenus(); closeFilterMenu(); closeOwnerModal(); return; }
     if (e.target.id === "reply" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendReply(c); }
     if (e.target.id === "payUrl" && e.key === "Enter") { e.preventDefault(); sendPay(c); }
   });
   document.addEventListener("click", (e) => {
-    if (!attachMenuOpen && !payPopoverOpen) return;
-    if (e.target && e.target.closest && (e.target.closest(".attach-wrap") || e.target.closest(".pay-wrap"))) return;
+    if (attachMenuOpen || payPopoverOpen) {
+      if (!(e.target && e.target.closest && (e.target.closest(".attach-wrap") || e.target.closest(".pay-wrap")))) closeComposerMenus();
+    }
+    if (filterMenuOpen && !(e.target && e.target.closest && e.target.closest(".filter-wrap"))) closeFilterMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
     closeComposerMenus();
+    closeFilterMenu();
+    closeOwnerModal();
+  });
+  function closeFilterMenu() {
+    if (!filterMenuOpen) return;
+    filterMenuOpen = false;
+    renderFilterChrome();
+  }
+  function openFilterMenu() {
+    filterMenuOpen = true;
+    renderFilterChrome();
+  }
+  function clearFilters() {
+    filter = "all";
+    labelFilter = "";
+    renderFilterChrome();
+    renderList();
+  }
+  function closeOwnerModal() {
+    ownerModalOpen = false;
+    const modal = $("ownerModal");
+    const gear = $("ownerSettingsBtn");
+    if (modal) modal.hidden = true;
+    if (gear) gear.setAttribute("aria-expanded", "false");
+  }
+  function openOwnerModal() {
+    if (!me || me.role !== "owner") return;
+    ownerModalOpen = true;
+    const modal = $("ownerModal");
+    const gear = $("ownerSettingsBtn");
+    if (modal) modal.hidden = false;
+    if (gear) gear.setAttribute("aria-expanded", "true");
+    loadLessons();
+    const closeBtn = $("ownerModalClose");
+    if (closeBtn) closeBtn.focus();
+  }
+  $("filterBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (filterMenuOpen) closeFilterMenu();
+    else openFilterMenu();
+  });
+  $("clearFiltersBtn").addEventListener("click", () => clearFilters());
+  $("filterMenuClear").addEventListener("click", () => clearFilters());
+  $("chatSearch").addEventListener("input", () => {
+    searchQuery = $("chatSearch").value || "";
+    renderList();
   });
   $("filters").addEventListener("click", (e) => {
     if (!e.target.dataset.f) return;
     filter = e.target.dataset.f;
-    labelFilter = "";
-    document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b === e.target));
-    render();
+    renderFilterChrome();
+    renderList();
   });
   $("labelFilters").addEventListener("click", (e) => {
     const name = e.target && e.target.dataset ? e.target.dataset.label : "";
     if (!name) return;
     labelFilter = labelFilter === name ? "" : name;
-    if (labelFilter) {
-      filter = "all";
-      document.querySelectorAll("#filters button").forEach((b) => b.classList.toggle("active", b.dataset.f === "all"));
-    }
-    render();
+    renderFilterChrome();
+    renderList();
   });
   async function saveShadow(body) {
     const r = await fetch("/api/shadow", {
@@ -1114,12 +1213,40 @@
   }
   const shadowEnabled = $("shadowEnabled");
   if (shadowEnabled) shadowEnabled.addEventListener("change", () => saveShadow({ enabled: shadowEnabled.checked }));
+  const ownerSettingsBtn = $("ownerSettingsBtn");
+  if (ownerSettingsBtn) ownerSettingsBtn.addEventListener("click", () => {
+    if (ownerModalOpen) closeOwnerModal();
+    else openOwnerModal();
+  });
+  const ownerModalClose = $("ownerModalClose");
+  if (ownerModalClose) ownerModalClose.addEventListener("click", () => closeOwnerModal());
+  const ownerModal = $("ownerModal");
+  if (ownerModal) ownerModal.addEventListener("click", (e) => {
+    if (e.target && e.target.hasAttribute && e.target.hasAttribute("data-close-owner")) closeOwnerModal();
+  });
+  const exportBtn = $("exportBtn");
+  if (exportBtn) exportBtn.addEventListener("click", async () => {
+    exportBtn.disabled = true;
+    try {
+      const r = await fetch("/api/shadow-export", { cache: "no-store", credentials: "same-origin" });
+      if (!r.ok) return;
+      const data = await r.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "grafton-shadow-export.json";
+      link.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      exportBtn.disabled = false;
+    }
+  });
   async function loadLessons() {
     const box = $("lessonsBox");
     const list = $("lessonsList");
     if (!box || !list) return;
     const owner = me && me.role === "owner";
-    box.hidden = !owner;
     if (!owner) return;
     try {
       const r = await fetch("/api/lessons", { cache: "no-store", credentials: "same-origin" });
@@ -1211,16 +1338,13 @@
       if (Array.isArray(data.labels)) {
         labelCatalog = data.labels.filter((name) => typeof name === "string" && name);
       }
-      const box = $("shadowBox");
-      if (box) {
-        const owner = data.me && data.me.role === "owner" && data.shadow;
-        box.hidden = !owner;
-        if (owner) {
-          $("shadowEnabled").checked = data.shadow.enabled === true;
-        }
-      }
+      const owner = data.me && data.me.role === "owner";
+      shadowOn = Boolean(owner && data.shadow && data.shadow.enabled === true);
+      if (owner && data.shadow && $("shadowEnabled")) $("shadowEnabled").checked = data.shadow.enabled === true;
+      renderOwnerChrome();
       if (!changed && force !== true) {
         renderWho();
+        renderOwnerChrome();
         return;
       }
       lastPayload = text;

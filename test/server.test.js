@@ -773,7 +773,7 @@ test("the inbox has no sample placeholder banner and uses a green Grafton theme"
     assert.doesNotMatch(css, /\.sample-banner/);
     assert.doesNotMatch(css, /#7a1f3d/);
     assert.match(css, /\.side-head\{[^}]*background:#166534/);
-    assert.match(css, /\.filters button\.active\{background:#166534/);
+    assert.match(css, /\.filter-group button\.active\{background:#166534/);
     assert.match(css, /\.chat-item\.selected\{background:#d8f0e1;border-left-color:#166534\}/);
     assert.match(css, /button\.primary\{background:#166534/);
     assert.match(css, /\.login-card h1\{[^}]*color:#166534/);
@@ -2723,7 +2723,8 @@ test("the inbox page can mute its own chime and does not open the first chat", a
     const notifyJs = (await req(port, "GET", "/notify.js")).body.toString("utf8");
     const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
     assert.match(page, /id="soundBtn"/);
-    assert.match(page, /Sound on/);
+    assert.match(page, /aria-pressed="true"/);
+    assert.match(page, /Mute the new-message sound/);
     assert.match(page, /src="\/notify.js"/);
     assert.match(js, /AudioContext/);
     assert.match(js, /webkitAudioContext/);
@@ -2738,6 +2739,42 @@ test("the inbox page can mute its own chime and does not open the first chat", a
     assert.doesNotMatch(notifyJs, /https?:\/\/\S+\.(?:mp3|wav|ogg)/);
     assert.match(css, /\.chat-item\.unread-chat \.chat-name/);
     assert.match(css, /\.unread\{/);
+  });
+});
+
+test("the inbox sidebar keeps customer chats in view and tucks owner tools away", async () => {
+  await withServer({ inboxPassword: INBOX_PASSWORD }, async (port) => {
+    const page = (await req(port, "GET", "/", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8");
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(page, /<h1>Grafton<\/h1>/);
+    assert.match(page, /id="who"/);
+    assert.match(page, /id="chatSearch"/);
+    assert.match(page, /id="filterBtn"/);
+    assert.match(page, /id="filterMenu"/);
+    assert.match(page, /id="ownerSettingsBtn"/);
+    assert.match(page, /id="ownerModal"/);
+    assert.match(page, /Owner settings/);
+    assert.match(page, /id="shadowEnabled"/);
+    assert.match(page, /Export comparison/);
+    assert.match(page, /Learn lessons/);
+    assert.match(page, /id="lessonsList"/);
+    assert.match(page, /Needs human/);
+    assert.match(page, /Product question/);
+    assert.doesNotMatch(page, /Doha · WhatsApp/);
+    assert.doesNotMatch(page, /Closed now/);
+    assert.doesNotMatch(page, /Sound on/);
+    assert.doesNotMatch(page, /New customer messages/);
+    assert.doesNotMatch(page, /data-f="whatsapp"/);
+    assert.doesNotMatch(page, /class="sound-row"/);
+    assert.match(js, /role !== "owner"/);
+    assert.match(js, /Filter \("/);
+    assert.match(js, /\/api\/shadow-export/);
+    assert.match(js, /chatSearch/);
+    assert.match(css, /\.modal\[hidden\]\{display:none\}/);
+    assert.match(css, /\.filter-menu\[hidden\]\{display:none\}/);
+    assert.match(css, /\.shadow-badge\{/);
+    assert.match(page, /id="shadowBadge"/);
   });
 });
 
