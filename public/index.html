@@ -7,41 +7,78 @@
 <div class="app">
   <aside class="sidebar">
     <header class="side-head">
-      <div><h1>Grafton Flowers</h1><div class="sub" id="who">Team inbox · WhatsApp customer replies</div></div>
+      <div class="side-brand">
+        <h1>Grafton</h1>
+        <div class="sub" id="who">Team inbox</div>
+      </div>
       <div class="side-actions">
+        <button id="soundBtn" class="icon-btn ghost head-icon" type="button" aria-pressed="true" aria-label="Mute the new-message sound" title="Mute the new-message sound">
+          <svg class="sound-on-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+          <svg class="sound-off-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M4 9v6h4l5 4V5L8 9H4zm15.5 3 2.1-2.1-1.4-1.4L18.1 10.6 16 8.5l-1.4 1.4 2.1 2.1-2.1 2.1L16 15.5l2.1-2.1 2.1 2.1 1.4-1.4-2.1-2.1z"/></svg>
+        </button>
+        <button id="ownerSettingsBtn" class="icon-btn ghost head-icon" type="button" hidden aria-haspopup="dialog" aria-controls="ownerModal" aria-expanded="false" aria-label="Owner settings" title="Owner settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.83 14.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.23.4.32.64.22l2.39-.96c.5.39 1.04.7 1.63.94l.36 2.54c.05.24.25.42.49.42h3.8c.24 0 .44-.18.49-.42l.36-2.54c.59-.24 1.13-.55 1.63-.94l2.39.96c.24.1.51 0 .64-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>
+          <span id="shadowBadge" class="shadow-badge" hidden aria-hidden="true"></span>
+        </button>
         <button id="signOutBtn" class="ghost small" type="button">Sign out</button>
-        <button id="resetBtn" class="ghost small" type="button" title="Restore the sample conversations">Reset sample</button>
       </div>
     </header>
-    <div class="sound-row">
-      <button id="soundBtn" class="ghost small" type="button" aria-pressed="true" title="Mute the new-message sound">Sound on</button>
-      <span class="sub">New customer messages</span>
-    </div>
-    <div id="shadowBox" class="shadow-box" hidden>
-      <label><input id="shadowEnabled" type="checkbox"> Shadow mode</label>
-    </div>
-    <div id="lessonsBox" class="shadow-box" hidden>
-      <div>Learned lessons</div>
-      <button id="learnBtn" class="ghost small" type="button">Learn from staff replies</button>
-      <ul id="lessonsList" class="lessons-list"></ul>
-    </div>
-    <div class="filters" id="filters">
-      <button data-f="all" class="active">All</button>
-      <button data-f="needs">Needs human</button>
-      <button data-f="bot">Bot</button>
-      <button data-f="human">Human</button>
-      <button data-f="whatsapp">WhatsApp</button>
-    </div>
-    <div class="filters" id="labelFilters" aria-label="Filter by label">
-      <button type="button" data-label="Product question">Product question</button>
-      <button type="button" data-label="Order help">Order help</button>
-      <button type="button" data-label="Payment">Payment</button>
-      <button type="button" data-label="Complaint">Complaint</button>
+    <div class="list-tools">
+      <input id="chatSearch" type="search" placeholder="Search name, phone, or message" aria-label="Search chats by customer name, phone number, or message" autocomplete="off">
+      <div class="filter-wrap">
+        <button id="filterBtn" class="ghost small" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="filterMenu">Filter</button>
+        <button id="clearFiltersBtn" class="ghost small" type="button" hidden>Clear</button>
+        <div id="filterMenu" class="filter-menu" hidden role="dialog" aria-label="Chat filters">
+          <div class="filter-menu-head">
+            <strong>Filters</strong>
+            <button id="filterMenuClear" class="ghost small" type="button">Clear</button>
+          </div>
+          <div class="filter-group" id="filters" role="group" aria-label="Status">
+            <div class="filter-label">Status</div>
+            <button type="button" data-f="all" class="active">All</button>
+            <button type="button" data-f="needs">Needs human</button>
+            <button type="button" data-f="bot">Bot</button>
+            <button type="button" data-f="human">Human</button>
+          </div>
+          <div class="filter-group" id="labelFilters" role="group" aria-label="Label">
+            <div class="filter-label">Label</div>
+            <button type="button" data-label="Product question">Product question</button>
+            <button type="button" data-label="Order help">Order help</button>
+            <button type="button" data-label="Payment">Payment</button>
+            <button type="button" data-label="Complaint">Complaint</button>
+          </div>
+        </div>
+      </div>
     </div>
     <ul id="chatList" class="chat-list"></ul>
-    <div class="side-links"><a href="/privacy">Privacy</a><a href="/data-deletion">Data deletion</a></div>
+    <div class="side-links">
+      <a href="/privacy">Privacy</a>
+      <a href="/data-deletion">Data deletion</a>
+      <button id="resetBtn" class="linkish" type="button" title="Restore the sample conversations">Reset sample</button>
+    </div>
   </aside>
   <main class="thread" id="thread"></main>
+</div>
+<div id="ownerModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-owner></div>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ownerModalTitle">
+    <div class="modal-head">
+      <h2 id="ownerModalTitle">Owner settings</h2>
+      <button id="ownerModalClose" class="ghost small" type="button">Close</button>
+    </div>
+    <div id="shadowBox" class="owner-section">
+      <label class="owner-toggle"><input id="shadowEnabled" type="checkbox"> Shadow mode</label>
+      <p class="sub">While shadow mode is on, the bot stores suggested replies without sending them.</p>
+    </div>
+    <div class="owner-actions">
+      <button id="exportBtn" class="ghost small" type="button">Export comparison</button>
+      <button id="learnBtn" class="ghost small" type="button">Learn lessons</button>
+    </div>
+    <div id="lessonsBox" class="owner-section">
+      <div class="owner-section-title">Learned lessons</div>
+      <ul id="lessonsList" class="lessons-list"></ul>
+    </div>
+  </div>
 </div>
 <script src="/data.js"></script>
 <script src="/notify.js"></script>
