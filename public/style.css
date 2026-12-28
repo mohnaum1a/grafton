@@ -10,12 +10,13 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .side-head button.ghost{background:rgba(255,255,255,.12);border-color:#86efac;color:#fff}
 .side-head button.ghost:hover{background:rgba(255,255,255,.22)}
 .side-actions{display:flex;gap:6px;align-items:center;flex-shrink:0}
-.side-head .head-icon{width:32px;height:32px;border-radius:8px;position:relative}
+.side-head button.ghost.head-icon{width:32px;height:32px;padding:0;border-radius:8px;position:relative;overflow:visible;color:#fff}
 .side-head .head-icon[aria-pressed="false"]{opacity:.72}
+.side-head .head-icon svg{display:block;width:18px;height:18px;flex-shrink:0;fill:currentColor;color:#ecfdf5}
 .sound-off-icon{display:none}
 #soundBtn[aria-pressed="false"] .sound-on-icon{display:none}
 #soundBtn[aria-pressed="false"] .sound-off-icon{display:block}
-.shadow-badge{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:999px;background:#facc15;box-shadow:0 0 0 1px #166534}
+.shadow-badge{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:999px;background:#facc15;box-shadow:0 0 0 1px #166534;pointer-events:none}
 .sub{font-size:12px;color:#5b6b62}
 .list-tools{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid #d7eadc;background:#f3faf5}
 .list-tools input[type="search"]{flex:1;min-width:0;font:inherit;font-size:13px;border:1px solid #b7cfc0;border-radius:8px;padding:6px 8px;background:#fff}
@@ -123,7 +124,9 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .video-preview-meta{display:flex;flex-direction:column;gap:6px;align-items:flex-start;min-width:0}
 .video-preview-meta span{font-size:12px;color:#3f5348;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .attach-wrap,.pay-wrap{position:relative}
-.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:38px;height:38px;padding:0}
+.icon-btn,button.ghost.icon-btn{display:inline-flex;align-items:center;justify-content:center;padding:0}
+.icon-btn{width:38px;height:38px}
+.icon-btn svg{display:block;flex-shrink:0}
 .attach-menu{position:absolute;bottom:calc(100% + 8px);left:0;z-index:6;min-width:250px;background:#fff;border:1px solid #b7cfc0;border-radius:10px;padding:6px;box-shadow:0 8px 24px rgba(31,41,51,.14);display:flex;flex-direction:column;gap:4px}
 .attach-menu[hidden]{display:none}
 .attach-option{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;border:0;background:#fff;border-radius:8px;padding:8px 10px;cursor:pointer;font:inherit;font-weight:600;color:#1f2933;text-align:left}

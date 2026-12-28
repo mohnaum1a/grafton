@@ -2774,7 +2774,10 @@ test("the inbox sidebar keeps customer chats in view and tucks owner tools away"
     assert.match(css, /\.modal\[hidden\]\{display:none\}/);
     assert.match(css, /\.filter-menu\[hidden\]\{display:none\}/);
     assert.match(css, /\.shadow-badge\{/);
+    assert.match(css, /\.side-head button\.ghost\.head-icon\{[^}]*padding:0/);
+    assert.match(css, /\.side-head \.head-icon svg\{[^}]*width:18px;height:18px/);
     assert.match(page, /id="shadowBadge"/);
+    assert.match(page, /width="18" height="18"/);
   });
 });
 
