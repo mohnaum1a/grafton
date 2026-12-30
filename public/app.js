@@ -354,7 +354,7 @@
     const clear = $("clearFiltersBtn");
     const menu = $("filterMenu");
     if (btn) {
-      btn.textContent = labelFilter ? "Filter · " + labelFilter : (count ? "Filter (" + count + ")" : "Filter");
+      btn.textContent = count ? "Filter (" + count + ")" : "Filter";
       btn.classList.toggle("has-filters", count > 0);
       btn.setAttribute("aria-expanded", filterMenuOpen ? "true" : "false");
     }
@@ -1401,6 +1401,7 @@
     const name = e.target && e.target.dataset ? e.target.dataset.label : "";
     if (!name) return;
     labelFilter = labelFilter === name ? "" : name;
+    closeFilterMenu();
     renderFilterChrome();
     renderList();
   });

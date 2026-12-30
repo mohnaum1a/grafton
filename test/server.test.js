@@ -5711,7 +5711,8 @@ test("custom labels appear in the filter catalog and keyword search finds messag
     assert.match(js, /\/api\/search\?q=/);
     assert.match(js, /search-hit/);
     assert.match(js, /catalogNames/);
-    assert.match(js, /Filter · /);
+    assert.match(js, /Filter \("/);
+    assert.match(js, /clearFiltersBtn/);
 
     const removed = await req(port, "POST", "/api/chat", JSON.stringify({
       id: "wa:97455551212",
