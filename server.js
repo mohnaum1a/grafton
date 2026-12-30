@@ -22,7 +22,9 @@
 // and stored under DATA_DIR/media. Incoming PDF documents and videos are
 // downloaded the same way and stored under DATA_DIR/media. GET /api/media/<file>
 // serves a stored photo, voice note, PDF, or video only to a signed-in inbox
-// session.
+// session. Incoming WhatsApp contact cards (message type contacts) are stored
+// from the webhook payload and shown as a readable card. GET /api/search?q=
+// finds chats by customer name, phone number, or message text.
 // Chats, replies, photos, voice notes, PDFs, videos, assignments, labels, bot/human mode, unread state,
 // and that staff attribution are written under DATA_DIR (default: webhook-data
 // next to this file). Mount a persistent disk at that path on Render or the
@@ -81,6 +83,9 @@ const DEFAULT_STAFF = [
 ];
 const MAX_LABELS = 8;
 const MAX_NOTES = 50;
+const MAX_SEARCH_QUERY = 80;
+const MAX_SEARCH_HITS = 40;
+const MAX_SEARCH_SNIPPET = 90;
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const SESSION_COOKIE = "grafton_session";
 
@@ -273,7 +278,7 @@ function createServer(options = {}) {
       handleLogout(req, res);
       return;
     }
-    if (page === "/api/messages" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/reply-document" || page === "/api/reply-video" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || page === "/api/lessons" || page === "/api/lessons/learn" || page === "/api/lessons/remove" || isMediaApiPath(page)) {
+    if (page === "/api/messages" || page === "/api/search" || page === "/api/reply" || page === "/api/reply-image" || page === "/api/reply-document" || page === "/api/reply-video" || page === "/api/chat" || page === "/api/shadow" || page === "/api/shadow-export" || page === "/api/lessons" || page === "/api/lessons/learn" || page === "/api/lessons/remove" || isMediaApiPath(page)) {
       if (!inboxAuthorized(req)) {
         sendUnauthorized(req, res);
         return;
@@ -342,6 +347,15 @@ function createServer(options = {}) {
         return;
       }
       sendMessages(req, res);
+      return;
+    }
+    if (page === "/api/search") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Method not allowed");
+        return;
+      }
+      sendSearch(req, res, url);
       return;
     }
 
@@ -1053,6 +1067,101 @@ function createServer(options = {}) {
     else res.end(json);
   }
 
+  function sendSearch(req, res, url) {
+    const query = clip(url.searchParams.get("q") || "", MAX_SEARCH_QUERY);
+    let hits = [];
+    try {
+      hits = query ? searchInbox(query) : [];
+    } catch (err) {
+      writeJson(res, 500, { query, hits: [] });
+      return;
+    }
+    writeJson(res, 200, { query, hits });
+  }
+
+  function searchInbox(query) {
+    const folded = foldSearch(query);
+    if (!folded) return [];
+    const names = new Map();
+    const translations = translationMap();
+    const hitsByPhone = new Map();
+    const consider = (phone, name, hay, snippetSource, mid, t, from) => {
+      if (!phone || !hay) return;
+      if (foldSearch(hay).indexOf(folded) === -1) return;
+      const prev = hitsByPhone.get(phone);
+      if (prev && prev.t >= t) return;
+      hitsByPhone.set(phone, {
+        id: "wa:" + phone,
+        name: name || names.get(phone) || formatPhone(phone),
+        phone: formatPhone(phone),
+        snippet: snippetAround(snippetSource || hay, query),
+        mid: mid || "",
+        t: t || 0,
+        from: from || "customer"
+      });
+    };
+
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      for (const value of valuesOf(parsed.body)) {
+        const nameByPhone = namesFromContacts(value.contacts);
+        for (const [phone, name] of nameByPhone) names.set(phone, name);
+        if (!Array.isArray(value.messages)) continue;
+        for (const msg of value.messages) {
+          const item = messageItem(msg, parsed.receivedAt, new Set());
+          if (!item) continue;
+          const found = translations.get(item.phone + ":" + item.id);
+          const translation = found && found.english ? found.english : "";
+          const hay = [item.text, translation, contactSearchText(item.contacts)].filter(Boolean).join("\n");
+          consider(
+            item.phone,
+            names.get(item.phone),
+            hay,
+            translation || item.text,
+            messageMid(item),
+            item.t,
+            "customer"
+          );
+        }
+      }
+    }
+
+    for (const line of loadTailLines(repliesFile)) {
+      const reply = parseReplyLine(line);
+      if (!reply) continue;
+      const hay = [reply.text, reply.originalEnglish].filter(Boolean).join("\n");
+      consider(
+        reply.phone,
+        names.get(reply.phone),
+        hay,
+        reply.originalEnglish || reply.text,
+        messageMid({ phone: reply.phone, t: reply.t, from: "agent", text: reply.text }),
+        reply.t,
+        "agent"
+      );
+    }
+
+    for (const [phone, name] of names) {
+      const hay = [name, formatPhone(phone), phone].join(" ");
+      if (foldSearch(hay).indexOf(folded) === -1) continue;
+      if (hitsByPhone.has(phone)) continue;
+      hitsByPhone.set(phone, {
+        id: "wa:" + phone,
+        name: name || formatPhone(phone),
+        phone: formatPhone(phone),
+        snippet: name || formatPhone(phone),
+        mid: "",
+        t: 0,
+        from: "customer"
+      });
+    }
+
+    return Array.from(hitsByPhone.values())
+      .sort((a, b) => b.t - a.t || a.phone.localeCompare(b.phone))
+      .slice(0, MAX_SEARCH_HITS);
+  }
+
   function processChatUpdate(raw, actor) {
     if (!actor) return { status: 401, body: { error: "unauthorized" } };
     let parsed;
@@ -1097,6 +1206,7 @@ function createServer(options = {}) {
         if (chat.labels.length >= MAX_LABELS) return { status: 400, body: { error: "invalid_label" } };
         chat.labels.push(label);
       }
+      rememberCatalogLabel(state, label);
     } else if (key === "read") {
       if (obj.read !== true) return { status: 400, body: { error: "invalid_chat" } };
       chat.unread = 0;
@@ -1109,6 +1219,7 @@ function createServer(options = {}) {
       const label = cleanLabel(obj.removeLabel);
       if (!label) return { status: 400, body: { error: "invalid_label" } };
       chat.labels = chat.labels.filter((item) => item !== label);
+      forgetUnusedCatalogLabel(state, label);
     }
     saveState(state);
     return {
@@ -1375,23 +1486,27 @@ function createServer(options = {}) {
     try {
       text = fs.readFileSync(stateFile, "utf8");
     } catch (err) {
-      if (err && err.code === "ENOENT") return { chats: {} };
-      return { chats: {}, unreadable: true };
+      if (err && err.code === "ENOENT") return { chats: {}, labels: [] };
+      return { chats: {}, labels: [], unreadable: true };
     }
     try {
       const obj = JSON.parse(text);
-      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { chats: {}, unreadable: true };
-      if (!obj.chats || typeof obj.chats !== "object" || Array.isArray(obj.chats)) return { chats: {} };
-      return { chats: obj.chats };
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { chats: {}, labels: [], unreadable: true };
+      const labels = savedLabelCatalog(obj.labels);
+      if (!obj.chats || typeof obj.chats !== "object" || Array.isArray(obj.chats)) return { chats: {}, labels };
+      return { chats: obj.chats, labels };
     } catch (err) {
-      return { chats: {}, unreadable: true };
+      return { chats: {}, labels: [], unreadable: true };
     }
   }
 
   function saveState(state) {
     fs.mkdirSync(dataDir, { recursive: true });
     const tmp = path.join(dataDir, ".inbox-state-" + process.pid + ".tmp");
-    fs.writeFileSync(tmp, JSON.stringify({ chats: state.chats }));
+    fs.writeFileSync(tmp, JSON.stringify({
+      chats: state.chats,
+      labels: savedLabelCatalog(state && state.labels)
+    }));
     fs.renameSync(tmp, stateFile);
   }
 
@@ -1894,7 +2009,10 @@ function createServer(options = {}) {
     if (decision && decision.order) chat.order = decision.order;
     if (decision && (decision.action === "handover" || decision.mode === "human")) chat.mode = "human";
     if (decision && decision.waitingPayment) chat.waitingPayment = true;
-    if (decision && decision.label) addChatLabel(chat, decision.label);
+    if (decision && decision.label) {
+      addChatLabel(chat, decision.label);
+      rememberCatalogLabel(state, decision.label);
+    }
     if (decision && decision.note) pushNote(chat, decision.note);
     rememberHandled(chat, ids);
     saveState(state);
@@ -2811,8 +2929,46 @@ function cleanLabel(value) {
   return clip(typeof value === "string" ? value : "", 40);
 }
 
+function savedLabelCatalog(list) {
+  const labels = [];
+  if (!Array.isArray(list)) return labels;
+  for (const label of list) {
+    const clean = cleanLabel(label);
+    if (clean && STARTER_LABELS.indexOf(clean) === -1 && labels.indexOf(clean) === -1) labels.push(clean);
+  }
+  return labels;
+}
+
+function rememberCatalogLabel(state, label) {
+  if (!state || typeof state !== "object") return;
+  const clean = cleanLabel(label);
+  if (!clean || STARTER_LABELS.indexOf(clean) !== -1) return;
+  if (!Array.isArray(state.labels)) state.labels = [];
+  if (state.labels.indexOf(clean) === -1) state.labels.push(clean);
+}
+
+function labelInUse(state, label) {
+  const chats = state && state.chats && typeof state.chats === "object" ? state.chats : {};
+  for (const phone of Object.keys(chats)) {
+    const labels = chats[phone] && Array.isArray(chats[phone].labels) ? chats[phone].labels : [];
+    if (labels.indexOf(label) !== -1) return true;
+  }
+  return false;
+}
+
+function forgetUnusedCatalogLabel(state, label) {
+  if (!state || STARTER_LABELS.indexOf(label) !== -1) return;
+  if (labelInUse(state, label)) return;
+  if (!Array.isArray(state.labels)) state.labels = [];
+  state.labels = state.labels.filter((item) => item !== label);
+}
+
 function labelCatalog(state) {
   const extra = [];
+  const saved = savedLabelCatalog(state && state.labels);
+  for (const label of saved) {
+    if (extra.indexOf(label) === -1) extra.push(label);
+  }
   const chats = state && state.chats && typeof state.chats === "object" ? state.chats : {};
   for (const phone of Object.keys(chats)) {
     const labels = chats[phone] && Array.isArray(chats[phone].labels) ? chats[phone].labels : [];
@@ -3157,6 +3313,11 @@ function messageItem(msg, receivedAt, seen) {
     const location = locationFromMessage(obj);
     if (location) item.location = location;
   }
+  if (type === "contacts" || Array.isArray(obj.contacts)) {
+    const contacts = contactsFromList(obj.contacts);
+    if (contacts.length) item.contacts = contacts;
+    if (type !== "contacts" && contacts.length) item.type = "contacts";
+  }
   return item;
 }
 
@@ -3199,13 +3360,84 @@ function withCaption(label, media) {
 }
 
 function contactLabel(list) {
-  if (!Array.isArray(list)) return "Contact card";
-  for (const item of list) {
-    const name = asObject(item) && asObject(item.name);
-    const label = clip(name && (name.formatted_name || name.first_name), 80);
-    if (label) return "Contact card: " + label;
+  const cards = contactsFromList(list);
+  if (!cards.length) return "Contact card";
+  return cards.map((card) => {
+    const bits = ["Contact card: " + (card.name || "Contact")];
+    for (const phone of card.phones || []) {
+      if (phone && phone.phone) bits.push(phone.phone);
+    }
+    return bits.join(" · ");
+  }).join("\n");
+}
+
+function contactsFromList(list) {
+  if (!Array.isArray(list)) return [];
+  const cards = [];
+  for (const item of list.slice(0, 5)) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    const nameObj = asObject(obj.name);
+    const joined = nameObj
+      ? [nameObj.first_name, nameObj.middle_name, nameObj.last_name].filter((part) => typeof part === "string" && part.trim()).join(" ")
+      : "";
+    const name = clip(nameObj && (nameObj.formatted_name || joined || nameObj.first_name), 80);
+    const phones = [];
+    if (Array.isArray(obj.phones)) {
+      for (const entry of obj.phones.slice(0, 8)) {
+        const phoneObj = asObject(entry);
+        if (!phoneObj) continue;
+        const digits = phoneDigits(phoneObj.wa_id) || phoneDigits(phoneObj.phone);
+        const raw = clip(typeof phoneObj.phone === "string" ? phoneObj.phone : "", 32) || (digits ? formatPhone(digits) : "");
+        if (!raw) continue;
+        const kind = clip(typeof phoneObj.type === "string" ? phoneObj.type : "", 20);
+        phones.push(kind ? { phone: raw, type: kind } : { phone: raw });
+      }
+    }
+    const emails = [];
+    if (Array.isArray(obj.emails)) {
+      for (const entry of obj.emails.slice(0, 4)) {
+        const emailObj = asObject(entry);
+        const email = clip(emailObj && emailObj.email, 80);
+        if (!email || email.indexOf("@") === -1) continue;
+        const kind = clip(emailObj && typeof emailObj.type === "string" ? emailObj.type : "", 20);
+        emails.push(kind ? { email, type: kind } : { email });
+      }
+    }
+    const orgObj = asObject(obj.org);
+    const org = clip(orgObj && (orgObj.company || orgObj.title || orgObj.department), 80);
+    if (!name && !phones.length && !emails.length && !org) continue;
+    const card = { name: name || "Contact", phones, emails };
+    if (org) card.org = org;
+    cards.push(card);
   }
-  return "Contact card";
+  return cards;
+}
+
+function contactSearchText(contacts) {
+  if (!Array.isArray(contacts)) return "";
+  const bits = [];
+  for (const card of contacts) {
+    if (!card || typeof card !== "object") continue;
+    if (card.name) bits.push(card.name);
+    if (card.org) bits.push(card.org);
+    for (const phone of card.phones || []) {
+      if (phone && phone.phone) bits.push(phone.phone);
+    }
+    for (const email of card.emails || []) {
+      if (email && email.email) bits.push(email.email);
+    }
+  }
+  return bits.join(" ");
+}
+
+function publicContacts(contacts) {
+  return contactsFromList(Array.isArray(contacts) ? contacts.map((card) => ({
+    name: { formatted_name: card && card.name },
+    phones: card && Array.isArray(card.phones) ? card.phones.map((phone) => ({ phone: phone && phone.phone, type: phone && phone.type })) : [],
+    emails: card && Array.isArray(card.emails) ? card.emails.map((email) => ({ email: email && email.email, type: email && email.type })) : [],
+    org: card && card.org ? { company: card.org } : undefined
+  })) : []);
 }
 
 function interactiveLabel(inter) {
@@ -3454,12 +3686,40 @@ function requestBuffer(method, urlString, settings) {
   });
 }
 
+function foldSearch(value) {
+  return String(value == null ? "" : value).normalize("NFC").toLowerCase();
+}
+
+function snippetAround(text, query) {
+  const source = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+  if (!source) return "";
+  const folded = foldSearch(source);
+  const needle = foldSearch(query);
+  const at = needle ? folded.indexOf(needle) : -1;
+  if (at === -1) return source.length > MAX_SEARCH_SNIPPET ? source.slice(0, MAX_SEARCH_SNIPPET - 1) + "…" : source;
+  const start = Math.max(0, at - 24);
+  const end = Math.min(source.length, at + needle.length + 48);
+  let snippet = source.slice(start, end);
+  if (start > 0) snippet = "…" + snippet;
+  if (end < source.length) snippet = snippet + "…";
+  return snippet;
+}
+
+function messageMid(item) {
+  if (!item) return "";
+  const basis = item.id
+    ? String(item.phone || "") + ":" + item.id
+    : String(item.phone || "") + ":" + String(item.t || 0) + ":" + String(item.from || "customer") + ":" + String(item.text || "").slice(0, 80);
+  return crypto.createHash("sha256").update(basis).digest("hex").slice(0, 16);
+}
+
 function publicMessage(item, mediaDir) {
   const out = {
     from: item.from || "customer",
     text: item.text,
     type: item.type,
-    t: item.t
+    t: item.t,
+    mid: messageMid(item)
   };
   if (item.link) out.link = true;
   if (item.staffId) out.staffId = item.staffId;
@@ -3505,6 +3765,10 @@ function publicMessage(item, mediaDir) {
       document.mimeType = stored.mimeType;
     }
     out.document = document;
+  }
+  if (item.type === "contacts") {
+    const contacts = publicContacts(item.contacts);
+    if (contacts.length) out.contacts = contacts;
   }
   if (isLocationType(item.type)) {
     const source = item.location && typeof item.location === "object" ? item.location : {};

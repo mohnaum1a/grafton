@@ -878,6 +878,35 @@ test("a shared location is acknowledged and does not open or restart an order", 
   assert.equal(live.order.productName, "Pearl");
 });
 
+test("a contact card supplies the recipient number, and a card without a number asks the customer to type it", () => {
+  const waiting = {
+    productName: "Pastel",
+    priceQar: 460,
+    giftCard: "",
+    stage: "details",
+    recipient: "",
+    deliveryTime: ""
+  };
+  const withNumber = turn({
+    text: "Contact card: Lina · +974 0000 0000",
+    type: "contacts",
+    firstReply: false,
+    order: waiting
+  });
+  assert.equal(withNumber.order.recipient, "97400000000");
+  assert.match(withNumber.text, /time you would like it delivered|mobile number/i);
+  assert.doesNotMatch(withNumber.text, /unsupported/i);
+
+  const missing = turn({
+    text: "Contact card: Lina",
+    type: "contacts",
+    firstReply: false,
+    order: waiting
+  });
+  assert.equal(missing.order.recipient, "");
+  assert.match(missing.text, /type the recipient's mobile number/i);
+});
+
 test("an English gift card step still accepts an Arabic note after translation", () => {
   const asked = turn({
     text: "I would like the Pastel",
