@@ -1354,6 +1354,20 @@ function resolveTurn(input) {
     }
   }
 
+  if (input.type === "contacts") {
+    const waitingRecipient = (order.stage === "details" || (order.productName && order.giftCard !== null))
+      && (!order.recipient || order.recipient.length < 8);
+    if (waitingRecipient) {
+      const phone = extractRecipient(text);
+      order.stage = "details";
+      if (!phone) {
+        return sendDecision(order, withTone("Kindly type the recipient's mobile number.", tone));
+      }
+      const remembered = rememberLogistics(order, text);
+      return logisticsReply(order, tone, remembered.asap);
+    }
+  }
+
   if (order.stage === "details" || (order.productName && order.giftCard !== null)) {
     order.stage = "details";
     if (isShortAck(text) && !detailsComplete(order)) {

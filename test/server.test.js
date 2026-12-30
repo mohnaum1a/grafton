@@ -5546,3 +5546,272 @@ test("a stored lesson is read on the next bot draft without a restart", async ()
     assert.equal(bodies.some((text) => /pay\.example|checkout\?order_id=/.test(text)), false);
   });
 });
+
+function contactWebhook(phone, id, contacts, atMs) {
+  return recentPayload(phone, id, { type: "contacts", contacts }, atMs);
+}
+
+test("incoming WhatsApp contact cards are stored and shown as readable cards", async () => {
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    awaitBot: true,
+    catalog: [],
+    allowCatalogNetwork: false,
+    clock: () => now
+  }, async (port, dir) => {
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const posted = await req(port, "POST", "/webhook", contactWebhook("97455551212", "wamid.CARD", [{
+      name: { formatted_name: "Lina <script>", first_name: "Lina" },
+      phones: [
+        { phone: "+974 0000 0000", wa_id: "97400000000", type: "CELL" },
+        { phone: "+974 0000 0001", type: "HOME" }
+      ],
+      emails: [{ email: "lina@example.com", type: "WORK" }],
+      org: { company: "Pearl Desk" }
+    }], now));
+    assert.equal(posted.status, 200);
+
+    const hidden = await req(port, "GET", "/api/messages");
+    assert.equal(hidden.status, 401);
+
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const chat = listed.chats.find((item) => item.id === "wa:97455551212");
+    const card = chat.messages.find((item) => item.type === "contacts");
+    assert.equal(card.from, "customer");
+    assert.equal(card.contacts[0].name, "Lina <script>");
+    assert.deepEqual(card.contacts[0].phones.map((item) => item.phone), ["+974 0000 0000", "+974 0000 0001"]);
+    assert.equal(card.contacts[0].emails[0].email, "lina@example.com");
+    assert.equal(card.contacts[0].org, "Pearl Desk");
+    assert.match(card.text, /Contact card: Lina/);
+    assert.match(card.text, /\+974 0000 0000/);
+    assert.doesNotMatch(card.text, /Unsupported message/);
+    assert.equal(typeof card.mid, "string");
+    assert.equal(card.mid.length, 16);
+    const raw = listed.body ? listed.body.toString("utf8") : JSON.stringify(listed);
+    assert.equal(JSON.stringify(listed).includes("wamid."), false);
+    assert.equal(JSON.stringify(listed).includes("Unsupported message"), false);
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    const page = (await req(port, "GET", "/", null, auth)).body.toString("utf8");
+    assert.match(js, /contact-card/);
+    assert.match(js, /copy-phone/);
+    assert.match(js, /data-copy/);
+    assert.match(js, /Contact card/);
+    assert.match(css, /\.contact-card/);
+    assert.match(page, /id="chatSearch"/);
+    assert.match(page, /id="clearFiltersBtn"/);
+    assert.equal(fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").includes("+974 0000 0000"), true);
+  });
+});
+
+test("contact cards already saved in events.jsonl are shown from the raw payload", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-card-"));
+  const payload = {
+    object: "whatsapp_business_account",
+    entry: [{
+      changes: [{
+        value: {
+          contacts: [{ profile: { name: "Noura" }, wa_id: "97455551212" }],
+          messages: [{
+            from: "97455551212",
+            id: "wamid.OLDCARD",
+            timestamp: "1710000120",
+            type: "contacts",
+            contacts: [{
+              name: { formatted_name: "Old Contact" },
+              phones: [{ phone: "+974 0000 0000", wa_id: "97400000000" }]
+            }]
+          }]
+        }
+      }]
+    }]
+  };
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: "2026-12-16T09:00:00.000Z",
+    body: JSON.stringify(payload)
+  }) + "\n");
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    allowGraphNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false
+  });
+  const port = await listen(server);
+  try {
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const card = listed.chats[0].messages.find((item) => item.type === "contacts");
+    assert.equal(card.contacts[0].name, "Old Contact");
+    assert.equal(card.contacts[0].phones[0].phone, "+974 0000 0000");
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom labels appear in the filter catalog and keyword search finds message text", async () => {
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "",
+    awaitBot: true,
+    allowCatalogNetwork: false,
+    staff: staffOptions(["Hana", "Rami", "Noor", "Lina"]),
+    clock: () => now
+  }, async (port, dir) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.ROSE", {
+      type: "text",
+      text: { body: "Please deliver the crimson bouquet" }
+    }, now));
+    await req(port, "POST", "/webhook", recentPayload("97455551313", "wamid.AR", {
+      type: "text",
+      text: { body: "هل الورود متوفرة اليوم" }
+    }, now + 1000));
+    const auth = await session(port, "staff1", STAFF_PASSWORDS.staff1);
+    const added = await req(port, "POST", "/api/chat", JSON.stringify({
+      id: "wa:97455551212",
+      addLabel: "Wedding rush"
+    }), auth);
+    assert.equal(added.status, 200);
+    const labeled = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(labeled.labels.includes("Wedding rush"), true);
+    assert.deepEqual(labeled.chats.find((chat) => chat.id === "wa:97455551212").labels, ["Wedding rush"]);
+
+    const hidden = await req(port, "GET", "/api/search?q=crimson");
+    assert.equal(hidden.status, 401);
+
+    const found = JSON.parse((await req(port, "GET", "/api/search?q=CRIMSON", null, auth)).body.toString("utf8"));
+    assert.equal(found.hits.length, 1);
+    assert.equal(found.hits[0].id, "wa:97455551212");
+    assert.match(found.hits[0].snippet, /crimson bouquet/i);
+    assert.equal(typeof found.hits[0].mid, "string");
+    assert.equal(JSON.stringify(found).includes("wamid."), false);
+
+    const arabic = JSON.parse((await req(port, "GET", "/api/search?q=" + encodeURIComponent("الورود"), null, auth)).body.toString("utf8"));
+    assert.equal(arabic.hits.some((hit) => hit.id === "wa:97455551313"), true);
+
+    fs.appendFileSync(path.join(dir, "translations.jsonl"), JSON.stringify({
+      phone: "97455551313",
+      id: "wamid.AR",
+      english: "Are the roses available today",
+      original: "هل الورود متوفرة اليوم"
+    }) + "\n");
+    const translated = JSON.parse((await req(port, "GET", "/api/search?q=roses%20available", null, auth)).body.toString("utf8"));
+    assert.equal(translated.hits.some((hit) => hit.id === "wa:97455551313"), true);
+    assert.match(translated.hits.find((hit) => hit.id === "wa:97455551313").snippet, /roses available/i);
+
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    assert.match(js, /\/api\/search\?q=/);
+    assert.match(js, /search-hit/);
+    assert.match(js, /catalogNames/);
+    assert.match(js, /Filter · /);
+
+    const removed = await req(port, "POST", "/api/chat", JSON.stringify({
+      id: "wa:97455551212",
+      removeLabel: "Wedding rush"
+    }), auth);
+    assert.equal(removed.status, 200);
+    const cleared = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    assert.equal(cleared.labels.includes("Wedding rush"), false);
+  });
+});
+
+test("shadow mode reads a recipient number from a contact card and sends nothing", async () => {
+  const seen = [];
+  const now = Date.parse("2026-12-16T09:00:00.000Z");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grafton-shadow-card-"));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), JSON.stringify({
+    receivedAt: "2026-12-16T08:50:00.000Z",
+    body: JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{
+        changes: [{
+          value: {
+            contacts: [{ profile: { name: "Noura" }, wa_id: "97455551212" }],
+            messages: [{
+              from: "97455551212",
+              id: "wamid. earlier",
+              timestamp: String(Math.floor(Date.parse("2026-12-16T08:50:00.000Z") / 1000)),
+              type: "text",
+              text: { body: "No gift card" }
+            }]
+          }
+        }]
+      }]
+    })
+  }) + "\n");
+  fs.writeFileSync(path.join(dir, "inbox-state.json"), JSON.stringify({
+    chats: {
+      "97455551212": {
+        mode: "bot",
+        assignee: "",
+        labels: [],
+        notes: [],
+        unread: 0,
+        customerLang: "en",
+        replyLang: "en",
+        order: {
+          productName: "Pastel",
+          productUrl: "https://graftonflowersqatar.com/en/product/pastel-legacy-20",
+          priceQar: 460,
+          giftCard: "",
+          stage: "details",
+          recipient: "",
+          deliveryTime: ""
+        }
+      }
+    },
+    labels: []
+  }));
+  const server = createServer({
+    dataDir: dir,
+    tokenFile: path.join(dir, "missing-token"),
+    verifyToken: "",
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowGraphNetwork: false,
+    replyDelayMs: 0,
+    bubbleDelayMs: 0,
+    typingIndicator: false,
+    clock: () => now,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.SHADOWCARD");
+    }
+  });
+  const port = await listen(server);
+  try {
+    const owner = await session(port, "owner", INBOX_PASSWORD);
+    const enabled = await req(port, "POST", "/api/shadow", JSON.stringify({ enabled: true }), Object.assign({
+      "Content-Type": "application/json"
+    }, owner));
+    assert.equal(enabled.status, 200);
+    const posted = await req(port, "POST", "/webhook", contactWebhook("97455551212", "wamid.SHADOWCARD", [{
+      name: { formatted_name: "Lina" },
+      phones: [{ phone: "+974 0000 0000", wa_id: "97400000000" }]
+    }], now));
+    assert.equal(posted.status, 200);
+    assert.equal(seen.some((item) => item && item.type === "text"), false);
+    const ownerView = JSON.parse((await req(port, "GET", "/api/messages", null, owner)).body.toString("utf8"));
+    const chat = ownerView.chats.find((item) => item.id === "wa:97455551212");
+    const suggestion = (chat.suggestions || [])[0];
+    assert.ok(suggestion);
+    const text = (suggestion.messages || []).join("\n");
+    assert.match(text, /time you would like it delivered|mobile number|payment link/i);
+    assert.doesNotMatch(text, /type the recipient's mobile number/i);
+  } finally {
+    await close(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

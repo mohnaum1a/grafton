@@ -21,7 +21,7 @@ body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#
 .list-tools{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid #d7eadc;background:#f3faf5}
 .list-tools input[type="search"]{flex:1;min-width:0;font:inherit;font-size:13px;border:1px solid #b7cfc0;border-radius:8px;padding:6px 8px;background:#fff}
 .filter-wrap{position:relative;display:flex;align-items:center;gap:4px;flex-shrink:0}
-.filter-menu{position:absolute;top:calc(100% + 6px);right:0;z-index:8;width:min(260px,78vw);background:#fff;border:1px solid #b7cfc0;border-radius:10px;padding:10px;box-shadow:0 8px 24px rgba(31,41,51,.14);display:flex;flex-direction:column;gap:10px}
+.filter-menu{position:absolute;top:calc(100% + 6px);right:0;z-index:8;width:min(260px,78vw);max-height:min(70vh,420px);overflow:auto;background:#fff;border:1px solid #b7cfc0;border-radius:10px;padding:10px;box-shadow:0 8px 24px rgba(31,41,51,.14);display:flex;flex-direction:column;gap:10px}
 .filter-menu[hidden]{display:none}
 .filter-menu-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .filter-group{display:flex;flex-wrap:wrap;gap:6px}
@@ -111,6 +111,14 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg video.clip{display:block;width:280px;max-width:100%;max-height:240px;margin:4px 0;border-radius:8px;background:#111}
 .msg .video-missing{color:#3f5348}
 .msg .video-caption{margin-top:4px}
+.msg.contact-msg{min-width:min(240px,86%);max-width:min(340px,86%)}
+.msg .contact-card{display:flex;flex-direction:column;gap:6px;margin:2px 0}
+.msg .contact-kicker{font-size:12px;font-weight:700;color:#166534}
+.msg .contact-name{font-weight:700}
+.msg .contact-org,.msg .contact-email,.msg .contact-missing{color:#3f5348}
+.msg .contact-phone{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.msg .contact-kind{font-size:11px;color:#5b6b62;font-weight:600}
+.msg.search-hit{box-shadow:0 0 0 2px #166534}
 .msg.location-msg{min-width:min(240px,86%);max-width:min(340px,86%)}
 .msg .location-card{display:flex;flex-direction:column;gap:4px;margin:2px 0}
 .msg .location-kicker{font-size:12px;font-weight:700;color:#166534}
@@ -232,6 +240,7 @@ body.doc-page{display:block;height:auto;background:#eef6f0}
   .msg.pdf-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
   .msg.video-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
   .msg.location-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
+  .msg.contact-msg{min-width:min(240px,92%);max-width:min(320px,92%)}
   .msg video.clip{width:240px}
   .msg audio.voice{width:280px;min-width:240px}
   .msg img.photo{max-height:220px}

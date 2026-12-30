@@ -8,6 +8,10 @@
   let filter = "all";
   let labelFilter = "";
   let searchQuery = "";
+  let searchHits = null;
+  let searchTimer = null;
+  let searchGen = 0;
+  let pendingJump = null;
   let filterMenuOpen = false;
   let ownerModalOpen = false;
   let shadowOn = false;
@@ -167,8 +171,104 @@
     }
     if (m.type === "document") return prefix + (m.text || "Document");
     if (m.type === "location" || m.type === "live_location") return prefix + locationPreview(m);
+    if (isContactMessage(m)) return prefix + contactPreview(m);
     const shown = m.from === "customer" && m.translation ? m.translation : (m.text || "");
     return prefix + (m.link ? "Payment link sent" : shown);
+  }
+  function isContactMessage(m) {
+    return Boolean(m && (m.type === "contacts" || (Array.isArray(m.contacts) && m.contacts.length)));
+  }
+  function contactCards(m) {
+    if (m && Array.isArray(m.contacts) && m.contacts.length) return m.contacts;
+    return [];
+  }
+  function contactPreview(m) {
+    const cards = contactCards(m);
+    if (cards.length) {
+      const card = cards[0] || {};
+      const name = card.name || "Contact";
+      const phone = card.phones && card.phones[0] && card.phones[0].phone ? card.phones[0].phone : "";
+      return phone ? "Contact · " + name + " · " + phone : "Contact · " + name;
+    }
+    const text = typeof (m && m.text) === "string" ? m.text : "";
+    if (text && text !== "Unsupported message") return text.indexOf("Contact") === 0 ? text : "Contact card";
+    return "Contact card";
+  }
+  function contactHtml(m) {
+    const cards = contactCards(m);
+    if (!cards.length) {
+      const text = typeof (m && m.text) === "string" && m.text !== "Unsupported message" ? m.text : "Contact card";
+      return '<div class="contact-card"><div class="contact-kicker">Contact card</div><div class="contact-name">' + esc(text) + "</div></div>";
+    }
+    return cards.map((card) => {
+      const name = (card && card.name) || "Contact";
+      let html = '<div class="contact-card"><div class="contact-kicker">Contact card</div><div class="contact-name">' + esc(name) + "</div>";
+      if (card && card.org) html += '<div class="contact-org">' + esc(card.org) + "</div>";
+      const phones = card && Array.isArray(card.phones) ? card.phones : [];
+      phones.forEach((entry) => {
+        const number = entry && entry.phone ? String(entry.phone) : "";
+        if (!number) return;
+        html += '<div class="contact-phone"><span>' + esc(number) + (entry.type ? ' <span class="contact-kind">' + esc(entry.type) + "</span>" : "") +
+          '</span><button type="button" class="ghost small copy-phone" data-copy="' + esc(number) + '">Copy</button></div>';
+      });
+      const emails = card && Array.isArray(card.emails) ? card.emails : [];
+      emails.forEach((entry) => {
+        const email = entry && entry.email ? String(entry.email) : "";
+        if (!email) return;
+        html += '<div class="contact-email">' + esc(email) + (entry.type ? ' <span class="contact-kind">' + esc(entry.type) + "</span>" : "") + "</div>";
+      });
+      if (!phones.length) html += '<div class="contact-missing">No phone number on this card.</div>';
+      return html + "</div>";
+    }).join("");
+  }
+  function foldSearch(value) {
+    return String(value == null ? "" : value).normalize("NFC").toLowerCase();
+  }
+  function messageHaystack(m) {
+    if (!m) return "";
+    const bits = [m.text, m.translation, m.originalEnglish];
+    contactCards(m).forEach((card) => {
+      if (!card) return;
+      bits.push(card.name, card.org);
+      (card.phones || []).forEach((phone) => bits.push(phone && phone.phone));
+      (card.emails || []).forEach((email) => bits.push(email && email.email));
+    });
+    return bits.map((part) => String(part || "")).join("\n");
+  }
+  function localSnippet(c, query) {
+    const q = foldSearch(query).trim();
+    if (!q) return "";
+    const messages = c && Array.isArray(c.messages) ? c.messages : [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const hay = messageHaystack(messages[i]);
+      if (foldSearch(hay).indexOf(q) === -1) continue;
+      const shown = messages[i].translation || messages[i].originalEnglish || messages[i].text || hay;
+      return snippetAround(shown, query);
+    }
+    return "";
+  }
+  function snippetAround(text, query) {
+    const source = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+    if (!source) return "";
+    const folded = foldSearch(source);
+    const needle = foldSearch(query).trim();
+    const at = needle ? folded.indexOf(needle) : -1;
+    if (at === -1) return source.length > 90 ? source.slice(0, 89) + "…" : source;
+    const start = Math.max(0, at - 24);
+    const end = Math.min(source.length, at + needle.length + 48);
+    let snippet = source.slice(start, end);
+    if (start > 0) snippet = "…" + snippet;
+    if (end < source.length) snippet += "…";
+    return snippet;
+  }
+  function localMatchMid(c, query) {
+    const q = foldSearch(query).trim();
+    if (!q) return "";
+    const messages = c && Array.isArray(c.messages) ? c.messages : [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (foldSearch(messageHaystack(messages[i])).indexOf(q) !== -1) return messages[i].mid || "";
+    }
+    return "";
   }
   function parseSelected() {
     const m = (location.hash || "").match(/^#chat=(.+)$/);
@@ -189,14 +289,24 @@
   }
 
   function matchesSearch(c) {
-    const q = searchQuery.trim().toLowerCase();
+    const q = foldSearch(searchQuery).trim();
     if (!q) return true;
     const bits = [c.name, c.phone, previewOf(last(c))];
     (c.messages || []).forEach((m) => {
-      if (!m) return;
-      bits.push(m.text, m.translation, m.originalEnglish);
+      bits.push(messageHaystack(m));
     });
-    return bits.map((part) => String(part || "").toLowerCase()).join(" ").indexOf(q) !== -1;
+    if (bits.map((part) => foldSearch(part)).join(" ").indexOf(q) !== -1) return true;
+    return Boolean(c && c.source === "whatsapp" && searchHits && searchHits.has(String(c.id)));
+  }
+
+  function searchPreview(c) {
+    const q = searchQuery.trim();
+    if (!q) return previewOf(last(c));
+    if (c && c.source === "whatsapp" && searchHits && searchHits.has(String(c.id))) {
+      const hit = searchHits.get(String(c.id));
+      if (hit && hit.snippet) return hit.snippet;
+    }
+    return localSnippet(c, q) || previewOf(last(c));
   }
 
   function inFilter(c) {
@@ -244,7 +354,7 @@
     const clear = $("clearFiltersBtn");
     const menu = $("filterMenu");
     if (btn) {
-      btn.textContent = count ? "Filter (" + count + ")" : "Filter";
+      btn.textContent = labelFilter ? "Filter · " + labelFilter : (count ? "Filter (" + count + ")" : "Filter");
       btn.classList.toggle("has-filters", count > 0);
       btn.setAttribute("aria-expanded", filterMenuOpen ? "true" : "false");
     }
@@ -254,10 +364,22 @@
     document.querySelectorAll("#labelFilters button").forEach((b) => b.classList.toggle("active", b.dataset.label === labelFilter));
   }
 
+  function catalogNames() {
+    const names = [];
+    const add = (name) => {
+      if (typeof name === "string" && name && names.indexOf(name) === -1) names.push(name);
+    };
+    (labelCatalog.length ? labelCatalog : STARTER_LABELS).forEach(add);
+    visible().forEach((chat) => {
+      (chat && Array.isArray(chat.labels) ? chat.labels : []).forEach(add);
+    });
+    return names;
+  }
+
   function renderLabelFilters() {
     const el = $("labelFilters");
     if (!el) return;
-    const names = labelCatalog.length ? labelCatalog : STARTER_LABELS;
+    const names = catalogNames();
     el.innerHTML = '<div class="filter-label">Label</div>' + names.map((name) =>
       '<button type="button" data-label="' + esc(name) + '"' + (labelFilter === name ? ' class="active"' : "") + ">" + esc(name) + "</button>"
     ).join("");
@@ -278,7 +400,7 @@
       const unread = unreadCount(c);
       return '<li class="chat-item' + (c.id === selected ? " selected" : "") + (unread ? " unread-chat" : "") + '" data-id="' + esc(c.id) + '" data-source="' + (wa ? "whatsapp" : "sample") + '">' +
         '<div class="row"><span class="chat-name">' + esc(c.name) + ' <span class="chat-time">' + esc(c.phone) + '</span></span><span class="chat-time">' + fmt(l.t) + '</span></div>' +
-        '<div class="chat-prev">' + esc(previewOf(l)) + '</div>' +
+        '<div class="chat-prev">' + esc(searchPreview(c)) + '</div>' +
         '<div class="badges">' +
         (wa ? '<span class="badge wa">WhatsApp</span>' : "") +
         '<span class="badge ' + mode + '">' + (mode === "bot" ? "Bot" : "Human") + "</span>" +
@@ -332,6 +454,8 @@
       body = file + captionBlock(translatedCaption(m, caption, "PDF: "), caption, m, "pdf-caption");
     } else if (m.type === "location" || m.type === "live_location") {
       body = locationHtml(m);
+    } else if (isContactMessage(m)) {
+      body = contactHtml(m);
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else if (m.from === "customer" && m.translation) {
@@ -341,7 +465,8 @@
     } else {
       body = esc(m.text);
     }
-    return '<div class="msg ' + esc(m.from) + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + (m.type === "video" ? " video-msg" : "") + (isPdfMessage(m) ? " pdf-msg" : "") + (m.type === "location" || m.type === "live_location" ? " location-msg" : "") + '"><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
+    const hit = pendingJump && pendingJump.mid && m.mid === pendingJump.mid ? " search-hit" : "";
+    return '<div class="msg ' + esc(m.from) + hit + (m.link ? " link" : "") + (m.type === "image" ? " photo-msg" : "") + (m.type === "audio" ? " voice-msg" : "") + (m.type === "video" ? " video-msg" : "") + (isPdfMessage(m) ? " pdf-msg" : "") + (m.type === "location" || m.type === "live_location" ? " location-msg" : "") + (isContactMessage(m) ? " contact-msg" : "") + '"' + (m.mid ? ' data-mid="' + esc(m.mid) + '"' : "") + '><div class="who">' + esc(who) + "</div>" + body + '<div class="time">' + fmt(m.t) + "</div></div>";
   }
 
   function composerHtml(opts) {
@@ -450,7 +575,7 @@
     const chips = applied.map((name) =>
       '<button type="button" class="badge label" data-remove-label="' + esc(name) + '" title="Remove label">' + esc(name) + " ×</button>"
     ).join("");
-    const catalog = labelCatalog.length ? labelCatalog : STARTER_LABELS;
+    const catalog = catalogNames();
     const addOptions = '<option value="">Add label</option>' + catalog.filter((name) => applied.indexOf(name) === -1).map((name) =>
       '<option value="' + esc(name) + '">' + esc(name) + "</option>"
     ).join("");
@@ -481,7 +606,22 @@
     paintPdfPreview();
     paintVideoPreview();
     paintComposerMenus();
+    jumpToSearchHit();
+  }
+
+  function jumpToSearchHit() {
     const ms = $("msgs");
+    if (!ms) return;
+    const mid = pendingJump && String(pendingJump.chatId) === String(selected) ? pendingJump.mid : "";
+    if (mid) {
+      const node = ms.querySelector('.msg[data-mid="' + mid.replace(/"/g, "") + '"]');
+      if (node) {
+        node.classList.add("search-hit");
+        node.scrollIntoView({ block: "center" });
+        pendingJump = null;
+        return;
+      }
+    }
     ms.scrollTop = ms.scrollHeight;
   }
 
@@ -520,7 +660,7 @@
     }
     el.innerHTML = html;
     paintComposerMenus();
-    const ms = $("msgs"); ms.scrollTop = ms.scrollHeight;
+    jumpToSearchHit();
   }
 
   function renderSound() {
@@ -573,6 +713,7 @@
       payPopoverOpen = false;
     }
     selected = next;
+    if (pendingJump && String(pendingJump.chatId) !== String(selected)) pendingJump = null;
     const c = byId(selected);
     if (c && c.source !== "whatsapp" && typeof c.unread === "number") c.unread = 0;
     if (c && c.source === "whatsapp") {
@@ -606,6 +747,14 @@
 
   $("chatList").addEventListener("click", (e) => {
     const li = e.target.closest(".chat-item[data-id]"); if (!li) return;
+    const chat = byId(/^\d+$/.test(li.dataset.id) ? Number(li.dataset.id) : li.dataset.id);
+    const q = searchQuery.trim();
+    if (q && chat) {
+      const hit = chat.source === "whatsapp" && searchHits ? searchHits.get(String(chat.id)) : null;
+      pendingJump = { chatId: chat.id, mid: (hit && hit.mid) || localMatchMid(chat, q) };
+    } else {
+      pendingJump = null;
+    }
     selectChat(li.dataset.id);
   });
   function showSendError(id, message) {
@@ -1071,6 +1220,7 @@
         const input = $("videoInput");
         if (input && !input.disabled) input.click();
       } else if (t.id === "removeVideo") clearPendingVideo();
+      else if (t.dataset.copy) copyPhone(t.dataset.copy, t);
       else if (t.dataset.removeLabel) updateChat(c, { removeLabel: t.dataset.removeLabel });
       else if (t.id === "addCustomLabel") {
         const input = $("newLabel");
@@ -1187,7 +1337,60 @@
   $("chatSearch").addEventListener("input", () => {
     searchQuery = $("chatSearch").value || "";
     renderList();
+    scheduleSearch();
   });
+  function scheduleSearch() {
+    if (searchTimer) clearTimeout(searchTimer);
+    const q = searchQuery.trim();
+    if (!q) {
+      searchHits = null;
+      renderList();
+      return;
+    }
+    searchTimer = setTimeout(runSearch, 180);
+  }
+  async function runSearch() {
+    const q = searchQuery.trim();
+    const gen = ++searchGen;
+    if (!q) {
+      searchHits = null;
+      renderList();
+      return;
+    }
+    try {
+      const r = await fetch("/api/search?q=" + encodeURIComponent(q), { cache: "no-store", credentials: "same-origin" });
+      if (gen !== searchGen) return;
+      if (!r.ok) return;
+      const data = await r.json();
+      if (gen !== searchGen) return;
+      const hits = new Map();
+      (Array.isArray(data.hits) ? data.hits : []).forEach((hit) => {
+        if (hit && typeof hit.id === "string") hits.set(hit.id, hit);
+      });
+      searchHits = hits;
+      renderList();
+    } catch (err) {}
+  }
+  async function copyPhone(value, button) {
+    const text = String(value || "");
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+      else {
+        const input = document.createElement("textarea");
+        input.value = text;
+        document.body.appendChild(input);
+        input.select();
+        document.execCommand("copy");
+        input.remove();
+      }
+      if (button) {
+        const prev = button.textContent;
+        button.textContent = "Copied";
+        setTimeout(() => { if (button) button.textContent = prev || "Copy"; }, 1200);
+      }
+    } catch (err) {}
+  }
   $("filters").addEventListener("click", (e) => {
     if (!e.target.dataset.f) return;
     filter = e.target.dataset.f;
@@ -1345,6 +1548,8 @@
       if (!changed && force !== true) {
         renderWho();
         renderOwnerChrome();
+        renderLabelFilters();
+        renderFilterChrome();
         return;
       }
       lastPayload = text;
