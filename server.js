@@ -2583,13 +2583,20 @@ function createServer(options = {}) {
         if (i === skipIndex) continue;
         const item = chat.messages[i];
         if (!item) continue;
-        const original = typeof item.text === "string" ? item.text : "";
+        const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+        if (type && type !== "text") continue;
+        const original = typeof item.text === "string"
+          ? item.text
+          : (typeof item.text === "number" && Number.isFinite(item.text) ? String(item.text) : "");
         let text = original;
-        if (item.from === "customer" && item.translation) text = original + " / " + item.translation;
-        else if (item.from === "agent" && item.originalEnglish) text = item.originalEnglish;
+        if (item.from === "customer" && typeof item.translation === "string" && item.translation) {
+          text = original + " / " + item.translation;
+        } else if (item.from === "agent" && typeof item.originalEnglish === "string" && item.originalEnglish) {
+          text = item.originalEnglish;
+        }
         text = bot.redactForModel(text);
         if (!text) continue;
-        rows.push({ from: item.from === "agent" ? "agent" : "customer", text });
+        rows.push({ from: item.from === "agent" ? "agent" : "customer", text, type: "text" });
       }
       return rows.slice(-6);
     } catch (err) {
@@ -2597,14 +2604,63 @@ function createServer(options = {}) {
     }
   }
 
+  function sanitizeTranslateLog(value) {
+    return String(value || "")
+      .replace(/sk-[A-Za-z0-9_-]+/g, "[redacted]")
+      .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+      .replace(/\+?\d[\d\s().-]{7,}\d/g, "[number]")
+      .replace(/[\u0600-\u06FF]+/g, "[text]")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 180);
+  }
+
+  function openaiErrorMessage(body) {
+    if (!body || typeof body !== "object") return "";
+    if (body.error && typeof body.error.message === "string") return body.error.message;
+    if (typeof body.message === "string") return body.message;
+    return "";
+  }
+
+  function logTranslationFailure(result, err) {
+    if (err && err.message === "timeout") {
+      console.error("translation fallback: timeout");
+      return;
+    }
+    const status = result && typeof result.status === "number" ? result.status : 0;
+    const message = sanitizeTranslateLog(
+      openaiErrorMessage(result && result.body) || (err && err.message) || ""
+    );
+    const parts = ["translation fallback: model_error"];
+    if (status) parts.push(String(status));
+    if (message && message !== "model_error" && message !== "timeout") parts.push(message);
+    console.error(parts.join(" "));
+  }
+
+  async function askTranslateOnce(key, payload) {
+    const result = await withTimeout(deliverOpenAI(key, payload), 20000);
+    if (!result || typeof result.status !== "number" || result.status < 200 || result.status >= 300) {
+      logTranslationFailure(result, null);
+      return { ok: false, text: "", retry: true };
+    }
+    return { ok: true, text: bot.parseTranslation(bot.completionText(result.body)), retry: false };
+  }
+
   async function askTranslate(key, payload) {
     if (JSON.stringify(payload).indexOf(key) !== -1) return "";
-    const result = await withTimeout(deliverOpenAI(key, payload), 8000);
-    if (!result || result.status < 200 || result.status >= 300) {
-      console.error("translation fallback: model_error");
-      return "";
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const next = await askTranslateOnce(key, payload);
+        if (next.ok) return next.text;
+        if (!next.retry) return "";
+      } catch (err) {
+        lastError = err;
+        logTranslationFailure(null, err);
+      }
     }
-    return bot.parseTranslation(bot.completionText(result.body));
+    if (lastError && lastError.message === "timeout") return "";
+    return "";
   }
 
   async function translateText(text, direction, extra) {
@@ -2638,7 +2694,7 @@ function createServer(options = {}) {
           context
         });
         const next = await askTranslate(key, payload);
-        if (!next) continue;
+        if (!next) break;
         const restored = bot.restoreTranslationTokens(next, packed);
         if (!restored.ok || !bot.validTranslation(source, restored.text, direction, catalog)) {
           console.error("translation fallback: invalid");
@@ -2649,27 +2705,32 @@ function createServer(options = {}) {
       }
       if (!translated) return "";
       if (direction !== "en-ar") return translated;
-      const backPayload = bot.buildTranslateRequest({
-        model: configuredModel(),
-        text: translated,
-        direction: "ar-en",
-        backTranslate: true
-      });
-      const back = await askTranslate(key, backPayload);
-      if (!back || !bot.meaningDiffers(source, back)) return translated;
-      const regenPayload = bot.buildTranslateRequest({
-        model: configuredModel(),
-        text: packed.text,
-        direction: "en-ar",
-        bot: extra && extra.bot === true,
-        context
-      });
-      const regenerated = await askTranslate(key, regenPayload);
-      const restoredRegen = bot.restoreTranslationTokens(regenerated, packed);
-      if (restoredRegen.ok && bot.validTranslation(source, restoredRegen.text, direction, catalog)) return restoredRegen.text;
-      return translated;
+      try {
+        const backPayload = bot.buildTranslateRequest({
+          model: configuredModel(),
+          text: translated,
+          direction: "ar-en",
+          backTranslate: true
+        });
+        const back = await askTranslate(key, backPayload);
+        if (!back || !bot.meaningDiffers(source, back)) return translated;
+        const regenPayload = bot.buildTranslateRequest({
+          model: configuredModel(),
+          text: packed.text,
+          direction: "en-ar",
+          bot: extra && extra.bot === true,
+          context
+        });
+        const regenerated = await askTranslate(key, regenPayload);
+        const restoredRegen = bot.restoreTranslationTokens(regenerated, packed);
+        if (restoredRegen.ok && bot.validTranslation(source, restoredRegen.text, direction, catalog)) return restoredRegen.text;
+        return translated;
+      } catch (err) {
+        console.error("translation fallback: back_translation_" + (err && err.message === "timeout" ? "timeout" : "model_error"));
+        return translated;
+      }
     } catch (err) {
-      console.error("translation fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));
+      logTranslationFailure(null, err);
       return "";
     }
   }
