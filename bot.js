@@ -11,8 +11,44 @@ const WEBSITE_LINE = "Would you like to visit " + WEBSITE_URL + " to check the f
 const WEBSITE_HELP = "If you have trouble purchasing online, then please contact me again with the order image and I will process your order on WhatsApp.";
 const PAYMENT_SOON = "Okay, now that we have all the details with us, I'm just going to send you a payment link over for you to make the payment, and then we can process the order. Please note that the payment link will be active for 15 minutes. Once the payment is done, the order can be confirmed and preparation of the arrangement can start.";
 const SHADOW_NIGHT_TEXT = "Thank you for contacting us. We are closed at the moment. You can place your order on www.graftonflowersqatar.com for delivery tomorrow between 10 AM and 9 PM. Thank you.";
+const GULF_DIALECT_GLOSSARY = [
+  "سيده/سيدا = straight",
+  "مب/مو = not",
+  "ابي/أبغى = I want",
+  "شلون = how",
+  "شنو/شو = what",
+  "وين = where",
+  "وايد = a lot",
+  "زين = good",
+  "الحين = now",
+  "باچر/باكر = tomorrow",
+  "عقب = after",
+  "كم/بكم/على كم = how much",
+  "يبغى/يبي = wants",
+  "خلاص = done/ok",
+  "خطين = two lines",
+  "سطر = line (card text)",
+  "بطاقة/كرت = card",
+  "المستلم = recipient",
+  "توصيل = delivery",
+  "فلوس = money",
+  "بوكيه = bouquet",
+  "ورد = flowers"
+].join("; ");
+const SHOP_TRANSLATE_CONTEXT = [
+  "Shop context: Grafton Flowers Qatar WhatsApp.",
+  "These chats are flower shop orders: arrangements, gift card message wording, delivery, recipient number, and payment.",
+  "Recent chat is for disambiguation only. Translate only the target message."
+].join(" ");
+const TRANSLATE_TARGET_MARK = "Translate only this message:";
 const AR_EN_PROMPT = [
   "Translate this Grafton Flowers WhatsApp customer message from Arabic into clear English.",
+  "Treat the input as Gulf/Qatari colloquial WhatsApp Arabic. It is often unvowelled, misspelled, mixed with English, or written in Arabizi.",
+  "Prefer the Gulf/Qatari dialect meaning over Modern Standard Arabic. Translate the meaning, not word-by-word.",
+  "Example: سيده or سيدا with مب and خطين is about writing a gift card message in one straight line, not two lines. Do not read سيده as MSA سيدة (lady) in that gift-card wording sense.",
+  "If a dialect word is uncertain, a short alternative in brackets for staff is fine, for example: Write it straight (in one line), not two lines.",
+  "Gulf dialect glossary: " + GULF_DIALECT_GLOSSARY + ".",
+  SHOP_TRANSLATE_CONTEXT,
   "Keep names, numbers, QAR prices, URLs, product names, and order details exactly.",
   "If the message is a gift card note, translate the meaning and keep any names.",
   "Return JSON only: {\"translation\":\"...\"}."
@@ -25,16 +61,30 @@ const KEEP_ENGLISH_FACTS = [
   "Translate every other English word into Arabic. Do not leave leftover English at the start, middle, or end of the Arabic sentence.",
   "Do not append English words such as today, please, okay, or across after the Arabic."
 ].join(" ");
+const KEEP_ENGLISH_MEANING = [
+  "Keep the exact meaning. Never add, drop, or soften facts: prices, times, yes/no, and availability.",
+  "Natural Qatari Arabic is required, and the facts must stay the same as the English."
+].join(" ");
 const EN_QA_PROMPT = [
   "Translate this Grafton Flowers WhatsApp reply from English into natural, warm, polite Qatari/Gulf Arabic.",
   "Use everyday polite Qatari customer-service tone, not stiff textbook Modern Standard Arabic.",
+  KEEP_ENGLISH_MEANING,
   KEEP_ENGLISH_FACTS,
+  SHOP_TRANSLATE_CONTEXT,
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
 const BOT_QA_PROMPT = [
   "Translate this Grafton Flowers automated WhatsApp bot reply from English into natural, warm, polite Qatari/Gulf Arabic.",
   "Use everyday polite Qatari customer-service tone, not stiff textbook Modern Standard Arabic.",
+  KEEP_ENGLISH_MEANING,
   KEEP_ENGLISH_FACTS,
+  SHOP_TRANSLATE_CONTEXT,
+  "Return JSON only: {\"translation\":\"...\"}."
+].join(" ");
+const BACK_EN_PROMPT = [
+  "Translate this Grafton Flowers WhatsApp Arabic reply back into English for a meaning check.",
+  "Keep names, numbers, QAR prices, URLs, product names, order numbers, and phone numbers exactly.",
+  "Translate the meaning, not word-by-word. Do not add, drop, or soften facts.",
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
 const LATIN_ALLOW = new Set([
@@ -378,20 +428,102 @@ function shouldTranslateOutgoing(replyLang, text, link) {
   return /[A-Za-z]/.test(value);
 }
 
-function buildTranslateRequest(input) {
-  const direction = input && input.direction === "en-ar" ? "en-ar" : "ar-en";
+function translateContextLines(context) {
+  const list = Array.isArray(context) ? context.slice(-6) : [];
+  const lines = [];
+  for (const item of list) {
+    if (!item) continue;
+    const text = clipText(typeof item.text === "string" ? item.text : "", 500);
+    if (!text) continue;
+    const who = item.from === "agent" ? "Grafton" : item.from === "system" ? "Note" : "Customer";
+    lines.push(who + ": " + redactForModel(text));
+  }
+  return lines;
+}
+
+function translateUserContent(input) {
   const text = clipText(input && input.text, 4096);
-  const prompt = direction === "en-ar"
-    ? (input && input.bot === true ? BOT_QA_PROMPT : EN_QA_PROMPT)
-    : AR_EN_PROMPT;
+  if (input && input.backTranslate === true) return text;
+  const lines = [SHOP_TRANSLATE_CONTEXT];
+  const recent = translateContextLines(input && input.context);
+  if (recent.length) {
+    lines.push("Recent chat:");
+    lines.push(recent.join("\n"));
+  } else {
+    lines.push("Recent chat: (none)");
+  }
+  lines.push(TRANSLATE_TARGET_MARK);
+  lines.push(text);
+  return lines.join("\n");
+}
+
+function translateTargetText(userContent) {
+  const value = String(userContent || "");
+  const at = value.lastIndexOf(TRANSLATE_TARGET_MARK);
+  if (at === -1) return value.trim();
+  return value.slice(at + TRANSLATE_TARGET_MARK.length).replace(/^\s+/, "").split(/\n\nTranslate every remaining English word/)[0].trim();
+}
+
+function buildTranslateRequest(input) {
+  const backTranslate = input && input.backTranslate === true;
+  const direction = backTranslate ? "ar-en" : (input && input.direction === "en-ar" ? "en-ar" : "ar-en");
+  const prompt = backTranslate
+    ? BACK_EN_PROMPT
+    : (direction === "en-ar"
+      ? (input && input.bot === true ? BOT_QA_PROMPT : EN_QA_PROMPT)
+      : AR_EN_PROMPT);
   return {
     model: validModel(input && input.model),
+    temperature: 0,
     response_format: { type: "json_object" },
     messages: [
       { role: "system", content: prompt },
-      { role: "user", content: text }
+      { role: "user", content: translateUserContent(input) }
     ]
   };
+}
+
+function meaningTokens(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06ff]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word && word.length > 1 && !COMMON_ENGLISH.has(word) && word !== "qar");
+}
+
+function yesNoPolarity(text) {
+  const value = String(text || "").toLowerCase();
+  const no = /\b(?:no|not|never|cannot|can't|don't|do not|isn't|aren't|wasn't|won't|sold out|unavailable)\b/.test(value);
+  const yes = /\b(?:yes|yeah|available|can|will)\b/.test(value);
+  if (no && !yes) return "no";
+  if (yes && !no) return "yes";
+  return "";
+}
+
+function meaningDiffers(source, backTranslation) {
+  const src = clipText(source, 4096);
+  const back = clipText(backTranslation, 4096);
+  if (!src || !back) return true;
+  if (!translationKeepsFacts(src, back)) return true;
+  const srcPolarity = yesNoPolarity(src);
+  const backPolarity = yesNoPolarity(back);
+  if (srcPolarity && backPolarity && srcPolarity !== backPolarity) return true;
+  if (/\b(?:sold out|unavailable)\b/i.test(src) !== /\b(?:sold out|unavailable)\b/i.test(back)) return true;
+  if (/\bavailable\b/i.test(src) && /\b(?:sold out|unavailable)\b/i.test(back)) return true;
+  const srcTimes = src.match(/\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b/gi) || [];
+  for (const stamp of srcTimes) {
+    const compact = stamp.replace(/\./g, "").replace(/\s+/g, "\\s*");
+    if (!new RegExp(compact, "i").test(back.replace(/\./g, ""))) return true;
+  }
+  const needed = meaningTokens(src);
+  if (!needed.length) return false;
+  const got = new Set(meaningTokens(back));
+  let hit = 0;
+  for (const word of needed) {
+    if (got.has(word)) hit += 1;
+  }
+  return hit / needed.length < 0.5;
 }
 
 function parseTranslation(raw) {
@@ -1979,11 +2111,13 @@ module.exports = {
   englishStandIn,
   shouldTranslateOutgoing,
   buildTranslateRequest,
+  translateTargetText,
   parseTranslation,
   translationKeepsFacts,
   leftoverEnglishWords,
   translationIsCleanArabic,
   validTranslation,
+  meaningDiffers,
   isThanks,
   isCancelRequest,
   isOrderId,
@@ -1994,6 +2128,10 @@ module.exports = {
   latestMessageLang,
   EN_QA_PROMPT,
   BOT_QA_PROMPT,
+  AR_EN_PROMPT,
+  BACK_EN_PROMPT,
+  GULF_DIALECT_GLOSSARY,
+  TRANSLATE_TARGET_MARK,
   SHADOW_NIGHT_TEXT,
   windowOpen,
   greetingFor,

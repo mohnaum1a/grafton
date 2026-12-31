@@ -1,0 +1,10 @@
+{
+  "arabic": "اكتبها سيده مب خطين",
+  "english": "Write it straight (in one line), not two lines.",
+  "wrongEnglish": "Write it for a lady, not two lines.",
+  "context": [
+    { "from": "agent", "text": "Would you like to have a gift card message sent across?" },
+    { "from": "customer", "text": "Yes, Happy birthday Mum" },
+    { "from": "agent", "text": "How should the gift card message be written?" }
+  ]
+}

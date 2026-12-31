@@ -1842,7 +1842,7 @@ function createServer(options = {}) {
       const decision = bot.resolveTurn(Object.assign({}, input, { text: bot.blockReason(text) ? text : originalText }));
       keepOriginalGiftCard(decision, previousGift, originalText);
       if (quiet) {
-        const messages = await shadowDecisionMessages(decision, transcript, [], bot.normalizeLang(state.chats[phone] && state.chats[phone].customerLang));
+        const messages = await shadowDecisionMessages(decision, transcript, [], bot.normalizeLang(state.chats[phone] && state.chats[phone].customerLang), phone);
         await storeShadowSuggestion(phone, ids, originalText, decision, transcript, messages);
         await maybeShadowNightNotice(phone);
         return;
@@ -1904,7 +1904,7 @@ function createServer(options = {}) {
       let messages = [];
       let action = decision.action;
       if ((action === "send" || action === "handover") && decision.text && bot.isSafeBotText(decision.text)) {
-        messages = await shadowDecisionMessages(decision, transcript, input.catalog, customerLang);
+        messages = await shadowDecisionMessages(decision, transcript, input.catalog, customerLang, phone);
       } else if (action === "send") {
         action = "handover";
       }
@@ -1936,7 +1936,7 @@ function createServer(options = {}) {
       return;
     }
     const worded = await wordMessages(decision.text, transcript, input.catalog);
-    const localized = await localizeBotMessages(worded, customerLang);
+    const localized = await localizeBotMessages(worded, customerLang, phone);
     const messages = localized.messages;
     let sentOk = false;
     for (let i = 0; i < messages.length; i++) {
@@ -2083,7 +2083,7 @@ function createServer(options = {}) {
     const existing = state.chats && state.chats[phone];
     if (existing && existing.shadowNightWindow === key) return;
     const lang = bot.normalizeLang(existing && existing.customerLang);
-    const localized = await localizeBotMessages([SHADOW_NIGHT_TEXT], lang);
+    const localized = await localizeBotMessages([SHADOW_NIGHT_TEXT], lang, phone);
     const sent = await sendBotMessage(phone, localized.messages[0], localized.originals[0] || "");
     if (!sent.ok) return;
     const fresh = loadState();
@@ -2107,7 +2107,7 @@ function createServer(options = {}) {
         const text = bot.nudgeText();
         if (!bot.isSafeBotText(text)) continue;
         const worded = await wordMessages(text, transcriptFor(phone, state), []);
-        const localized = await localizeBotMessages(worded, chat.customerLang);
+        const localized = await localizeBotMessages(worded, chat.customerLang, phone);
         const messages = localized.messages;
         let nudged = false;
         for (let i = 0; i < messages.length; i++) {
@@ -2351,19 +2351,19 @@ function createServer(options = {}) {
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
-  async function shadowDecisionMessages(decision, transcript, catalog, lang) {
+  async function shadowDecisionMessages(decision, transcript, catalog, lang, phone) {
     if (!decision || !decision.text || !bot.isSafeBotText(decision.text)) return [];
     const worded = decision.action === "handover"
       ? bot.splitFallback(decision.text)
       : await wordMessages(decision.text, transcript, catalog);
-    return (await localizeBotMessages(worded, lang)).messages;
+    return (await localizeBotMessages(worded, lang, phone)).messages;
   }
 
   async function sendHandoverAck(phone, decision, lang) {
     if (!decision || !decision.text || !bot.isSafeBotText(decision.text)) return;
     if (!configuredAccessToken()) return;
     const worded = bot.splitFallback(decision.text);
-    const localized = await localizeBotMessages(worded, lang);
+    const localized = await localizeBotMessages(worded, lang, phone);
     const messages = localized.messages;
     for (let i = 0; i < messages.length; i++) {
       if (i) await waitBubble(messages[i]);
@@ -2555,6 +2555,58 @@ function createServer(options = {}) {
     return map;
   }
 
+  function recentTranslateContext(phone, excludeText) {
+    if (!phone) return [];
+    try {
+      const state = loadState();
+      const chats = buildChats(loadTailLines(eventsFile), loadTailLines(repliesFile), state, publicStaff(), mediaDir, translationMap());
+      const chat = chats.find((item) => item.id === "wa:" + phone);
+      if (!chat || !Array.isArray(chat.messages)) return [];
+      const skip = typeof excludeText === "string" ? excludeText.trim() : "";
+      let skipIndex = -1;
+      if (skip) {
+        for (let i = chat.messages.length - 1; i >= 0; i -= 1) {
+          const item = chat.messages[i];
+          const original = item && typeof item.text === "string" ? item.text : "";
+          const caption = original.indexOf("Image: ") === 0 ? original.slice(7)
+            : original.indexOf("Video: ") === 0 ? original.slice(7)
+            : original.indexOf("PDF: ") === 0 ? original.slice(5)
+            : original;
+          if (original === skip || caption === skip) {
+            skipIndex = i;
+            break;
+          }
+        }
+      }
+      const rows = [];
+      for (let i = 0; i < chat.messages.length; i += 1) {
+        if (i === skipIndex) continue;
+        const item = chat.messages[i];
+        if (!item) continue;
+        const original = typeof item.text === "string" ? item.text : "";
+        let text = original;
+        if (item.from === "customer" && item.translation) text = original + " / " + item.translation;
+        else if (item.from === "agent" && item.originalEnglish) text = item.originalEnglish;
+        text = bot.redactForModel(text);
+        if (!text) continue;
+        rows.push({ from: item.from === "agent" ? "agent" : "customer", text });
+      }
+      return rows.slice(-6);
+    } catch (err) {
+      return [];
+    }
+  }
+
+  async function askTranslate(key, payload) {
+    if (JSON.stringify(payload).indexOf(key) !== -1) return "";
+    const result = await withTimeout(deliverOpenAI(key, payload), 8000);
+    if (!result || result.status < 200 || result.status >= 300) {
+      console.error("translation fallback: model_error");
+      return "";
+    }
+    return bot.parseTranslation(bot.completionText(result.body));
+  }
+
   async function translateText(text, direction, extra) {
     const source = typeof text === "string" ? text.trim() : "";
     if (!source) return "";
@@ -2572,27 +2624,47 @@ function createServer(options = {}) {
           catalog = [];
         }
       }
+      const context = extra && Array.isArray(extra.context)
+        ? extra.context
+        : recentTranslateContext(extra && extra.phone, extra && extra.excludeText);
+      let translated = "";
       for (let attempt = 0; attempt < 2; attempt++) {
         const payload = bot.buildTranslateRequest({
           model: configuredModel(),
           text: attempt === 0 ? source : (source + "\n\nTranslate every remaining English word into Arabic. Keep only product names, QAR prices, URLs, order numbers, and phone numbers in English."),
           direction,
-          bot: extra && extra.bot === true
+          bot: extra && extra.bot === true,
+          context
         });
-        if (JSON.stringify(payload).indexOf(key) !== -1) return "";
-        const result = await withTimeout(deliverOpenAI(key, payload), 8000);
-        if (!result || result.status < 200 || result.status >= 300) {
-          console.error("translation fallback: model_error");
-          continue;
-        }
-        const translated = bot.parseTranslation(bot.completionText(result.body));
-        if (!bot.validTranslation(source, translated, direction, catalog)) {
+        const next = await askTranslate(key, payload);
+        if (!next) continue;
+        if (!bot.validTranslation(source, next, direction, catalog)) {
           console.error("translation fallback: invalid");
           continue;
         }
-        return translated;
+        translated = next;
+        break;
       }
-      return "";
+      if (!translated) return "";
+      if (direction !== "en-ar") return translated;
+      const backPayload = bot.buildTranslateRequest({
+        model: configuredModel(),
+        text: translated,
+        direction: "ar-en",
+        backTranslate: true
+      });
+      const back = await askTranslate(key, backPayload);
+      if (!back || !bot.meaningDiffers(source, back)) return translated;
+      const regenPayload = bot.buildTranslateRequest({
+        model: configuredModel(),
+        text: source,
+        direction: "en-ar",
+        bot: extra && extra.bot === true,
+        context
+      });
+      const regenerated = await askTranslate(key, regenPayload);
+      if (regenerated && bot.validTranslation(source, regenerated, direction, catalog)) return regenerated;
+      return translated;
     } catch (err) {
       console.error("translation fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));
       return "";
@@ -2618,7 +2690,7 @@ function createServer(options = {}) {
       if (!original || !bot.hasArabic(original)) continue;
       const key = item.phone + ":" + item.id;
       if (existing.has(key)) continue;
-      const english = await translateText(original, "ar-en");
+      const english = await translateText(original, "ar-en", { phone: item.phone, excludeText: original });
       if (!english) continue;
       const record = {
         at: new Date(nowMs()).toISOString(),
@@ -2717,13 +2789,13 @@ function createServer(options = {}) {
     decision.order.giftCard = String(originalText || "").slice(0, 500);
   }
 
-  async function localizeBotMessages(messages, lang) {
+  async function localizeBotMessages(messages, lang, phone) {
     const list = Array.isArray(messages) ? messages : [];
     if (bot.normalizeLang(lang) !== "ar") return { messages: list.slice(), originals: list.map(() => "") };
     const out = [];
     const originals = [];
     for (const message of list) {
-      const translated = await translateText(message, "en-ar", { bot: true });
+      const translated = await translateText(message, "en-ar", { bot: true, phone });
       if (translated && bot.isSafeBotText(translated)) {
         out.push(translated);
         originals.push(message);
@@ -2748,7 +2820,7 @@ function createServer(options = {}) {
     if (!bot.shouldTranslateOutgoing(chatReplyLang(phone), source, link)) {
       return { ok: true, text: source, originalEnglish: "" };
     }
-    const translated = await translateText(source, "en-ar");
+    const translated = await translateText(source, "en-ar", { phone });
     if (!translated) return { ok: false, error: "translation_failed", text: "", originalEnglish: "" };
     return { ok: true, text: translated, originalEnglish: source };
   }
