@@ -431,21 +431,35 @@ function shouldTranslateOutgoing(replyLang, text, link) {
   return /[A-Za-z]/.test(value);
 }
 
+function asTranslateString(value) {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  return "";
+}
+
+function isTranslateTextMessage(item) {
+  if (!item || typeof item !== "object") return false;
+  const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+  if (!type || type === "text") return true;
+  return false;
+}
+
 function translateContextLines(context) {
-  const list = Array.isArray(context) ? context.slice(-6) : [];
+  const list = Array.isArray(context) ? context : [];
   const lines = [];
   for (const item of list) {
-    if (!item) continue;
-    const text = clipText(typeof item.text === "string" ? item.text : "", 500);
+    if (!isTranslateTextMessage(item)) continue;
+    const text = clipText(asTranslateString(item.text), 500);
     if (!text) continue;
     const who = item.from === "agent" ? "Grafton" : item.from === "system" ? "Note" : "Customer";
     lines.push(who + ": " + redactForModel(text));
   }
-  return lines;
+  return lines.slice(-6);
 }
 
 function translateUserContent(input) {
-  const text = clipText(input && input.text, 4096);
+  const text = clipText(asTranslateString(input && input.text), 4096);
   if (input && input.backTranslate === true) return text;
   const lines = [SHOP_TRANSLATE_CONTEXT];
   const recent = translateContextLines(input && input.context);
@@ -477,11 +491,10 @@ function buildTranslateRequest(input) {
       : AR_EN_PROMPT);
   return {
     model: validModel(input && input.model),
-    temperature: 0,
     response_format: { type: "json_object" },
     messages: [
-      { role: "system", content: prompt },
-      { role: "user", content: translateUserContent(input) }
+      { role: "system", content: asTranslateString(prompt) },
+      { role: "user", content: asTranslateString(translateUserContent(input)) }
     ]
   };
 }
@@ -2315,6 +2328,7 @@ module.exports = {
   englishStandIn,
   shouldTranslateOutgoing,
   buildTranslateRequest,
+  translateContextLines,
   translateTargetText,
   parseTranslation,
   translationKeepsFacts,

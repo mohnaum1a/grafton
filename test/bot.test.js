@@ -690,14 +690,16 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
     text: "كل عام وأنت بخير يا أمي"
   });
   assert.equal(toEnglish.model, "gpt-6.1-terra");
-  assert.equal(toEnglish.temperature, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(toEnglish, "temperature"), false);
+  assert.equal(typeof toEnglish.messages[0].content, "string");
+  assert.equal(typeof toEnglish.messages[1].content, "string");
   assert.match(JSON.stringify(toEnglish), /clear English/);
   const toArabic = bot.buildTranslateRequest({
     model: "",
     direction: "en-ar",
     text: "Pastel is QAR 460. https://graftonflowersqatar.com/"
   });
-  assert.equal(toArabic.temperature, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(toArabic, "temperature"), false);
   assert.match(JSON.stringify(toArabic), /Qatari\/Gulf Arabic/);
   assert.match(JSON.stringify(toArabic), /not stiff textbook Modern Standard Arabic/);
   assert.match(JSON.stringify(toArabic), /exactly as they appear/);
@@ -711,7 +713,7 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
     bot: true,
     text: "Melia is QAR 350."
   });
-  assert.equal(botArabic.temperature, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(botArabic, "temperature"), false);
   assert.match(JSON.stringify(botArabic), /automated WhatsApp bot reply/);
   assert.match(JSON.stringify(botArabic), /Keep product names, QAR prices/);
   assert.equal(bot.parseTranslation("{\"translation\":\"Happy birthday Mum\"}"), "Happy birthday Mum");
@@ -859,7 +861,7 @@ test("Gulf dialect translation prompts include glossary, shop context, and recen
     context: fixture.context
   });
   const englishBlob = JSON.stringify(toEnglish);
-  assert.equal(toEnglish.temperature, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(toEnglish, "temperature"), false);
   assert.equal(toEnglish.model, "gpt-6.1-terra");
   assert.match(englishBlob, /Gulf\/Qatari colloquial WhatsApp Arabic/);
   assert.match(englishBlob, /Prefer the Gulf\/Qatari dialect meaning over Modern Standard Arabic/);
@@ -914,13 +916,49 @@ test("Gulf dialect translation prompts include glossary, shop context, and recen
     text: "الورد جاهز.",
     backTranslate: true
   });
-  assert.equal(back.temperature, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(back, "temperature"), false);
   assert.match(back.messages[0].content, /back into English/);
+  assert.equal(typeof back.messages[1].content, "string");
   assert.equal(back.messages[1].content, "الورد جاهز.");
   assert.equal(bot.meaningDiffers("Pastel is QAR 460.", "Pastel is QAR 460."), false);
   assert.equal(bot.meaningDiffers("Pastel is QAR 460.", "Pastel is QAR 350."), true);
   assert.equal(bot.meaningDiffers("This arrangement is sold out.", "This arrangement is available."), true);
   assert.equal(bot.meaningDiffers("Delivery is at 6 pm.", "Delivery is at 8 pm."), true);
+});
+
+test("translation requests omit temperature and skip non-text chat context", () => {
+  const wording = bot.buildWordingRequest({
+    model: "",
+    transcript: [{ from: "customer", text: "Hello" }],
+    template: "How can I help you?",
+    catalog: CATALOG,
+    now: new Date("2026-12-16T09:00:00.000Z")
+  });
+  const translated = bot.buildTranslateRequest({
+    model: "",
+    direction: "en-ar",
+    text: 12,
+    context: [
+      { from: "customer", type: "image", text: "Image: red roses" },
+      { from: "customer", type: "contacts", text: "Contact: Lina" },
+      { from: "customer", type: "location", text: "Location pin" },
+      { from: "customer", type: "audio", text: "Voice message" },
+      { from: "customer", type: "text", text: "أبي أطلب ورد اليوم" },
+      { from: "agent", type: "text", text: null },
+      { from: "customer", text: { body: "not a string" } },
+      { from: "agent", type: "text", text: "Would you like to order some flowers today?" }
+    ]
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(wording, "temperature"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(translated, "temperature"), false);
+  assert.equal(translated.response_format.type, "json_object");
+  assert.equal(translated.model, wording.model);
+  assert.equal(typeof translated.messages[0].content, "string");
+  assert.equal(typeof translated.messages[1].content, "string");
+  assert.match(translated.messages[1].content, /أبي أطلب ورد اليوم/);
+  assert.match(translated.messages[1].content, /Would you like to order some flowers today/);
+  assert.doesNotMatch(translated.messages[1].content, /red roses|Contact: Lina|Location pin|Voice message|not a string/);
+  assert.equal(bot.translateTargetText(translated.messages[1].content), "12");
 });
 
 test("thanks, ok, already-sent notes, yes-no checks, and complaints get short staff-like replies", () => {

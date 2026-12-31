@@ -4784,7 +4784,7 @@ test("incoming Arabic is translated for agents and the original text is kept", a
   });
 });
 
-test("Gulf dialect gift-card Arabic is translated with glossary, chat context, and temperature 0", async () => {
+test("Gulf dialect gift-card Arabic is translated with glossary and chat context", async () => {
   const asked = [];
   await withServer({
     inboxPassword: INBOX_PASSWORD,
@@ -4817,8 +4817,10 @@ test("Gulf dialect gift-card Arabic is translated with glossary, chat context, a
     assert.equal(card.translation, GULF_CARD_LINE.english);
     const gulfAsk = asked.find((payload) => payload && payload.messages && /customer message from Arabic/.test(payload.messages[0].content) && bot.translateTargetText(payload.messages[1].content) === GULF_CARD_LINE.arabic);
     assert.ok(gulfAsk);
-    assert.equal(gulfAsk.temperature, 0);
+    assert.equal(Object.prototype.hasOwnProperty.call(gulfAsk, "temperature"), false);
     assert.equal(gulfAsk.model, "gpt-6.1-terra");
+    assert.equal(typeof gulfAsk.messages[0].content, "string");
+    assert.equal(typeof gulfAsk.messages[1].content, "string");
     assert.match(gulfAsk.messages[0].content, /سيده\/سيدا = straight/);
     assert.match(gulfAsk.messages[0].content, /مب\/مو = not/);
     assert.match(gulfAsk.messages[0].content, /Gulf\/Qatari colloquial WhatsApp Arabic/);
@@ -4995,12 +4997,12 @@ test("outgoing Qatari translation is back-translated and regenerated once when t
     assert.equal(agent.originalEnglish, "The roses are ready.");
     const outboundAsk = asked.filter((payload) => payload && payload.messages && /Qatari\/Gulf Arabic/.test(payload.messages[0].content) && /The roses are ready/.test(payload.messages[1].content));
     assert.ok(outboundAsk.length >= 2);
-    assert.equal(outboundAsk[0].temperature, 0);
+    assert.equal(Object.prototype.hasOwnProperty.call(outboundAsk[0], "temperature"), false);
     assert.match(outboundAsk[0].messages[0].content, /Never add, drop, or soften facts/);
     assert.match(outboundAsk[0].messages[1].content, /السلام عليكم/);
     const backAsk = asked.find((payload) => payload && payload.messages && /back into English/.test(payload.messages[0].content));
     assert.ok(backAsk);
-    assert.equal(backAsk.temperature, 0);
+    assert.equal(Object.prototype.hasOwnProperty.call(backAsk, "temperature"), false);
   });
 });
 
@@ -6062,5 +6064,275 @@ test("outgoing Arabic keeps both delivery times without trailing split fragments
     assert.doesNotMatch(arabic, /52 PM 45 PM/);
     assert.equal((arabic.match(/9:52 PM/g) || []).length, 1);
     assert.equal((arabic.match(/8:45 PM/g) || []).length, 1);
+  });
+});
+
+function gpt61TerraOpenAI(info, next) {
+  const payload = info && info.payload ? info.payload : {};
+  if (payload.model === "gpt-6.1-terra") {
+    if (Object.prototype.hasOwnProperty.call(payload, "temperature") && payload.reasoning_effort !== "none") {
+      return {
+        status: 400,
+        body: {
+          error: {
+            message: "Unsupported parameter: 'temperature' is not supported with this model.",
+            type: "invalid_request_error",
+            param: "temperature",
+            code: "unsupported_parameter"
+          }
+        }
+      };
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, "top_p") && payload.reasoning_effort !== "none") {
+      return {
+        status: 400,
+        body: {
+          error: {
+            message: "Unsupported parameter: 'top_p' is not supported with this model.",
+            type: "invalid_request_error",
+            param: "top_p",
+            code: "unsupported_parameter"
+          }
+        }
+      };
+    }
+  }
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  if (!messages.length || messages.some((item) => !item || typeof item.role !== "string" || typeof item.content !== "string" || !item.content)) {
+    return {
+      status: 400,
+      body: {
+        error: {
+          message: "Invalid type for 'messages': expected a string content value.",
+          type: "invalid_request_error",
+          param: "messages"
+        }
+      }
+    };
+  }
+  if (payload.response_format && payload.response_format.type && payload.response_format.type !== "json_object" && payload.response_format.type !== "json_schema" && payload.response_format.type !== "text") {
+    return {
+      status: 400,
+      body: {
+        error: {
+          message: "Invalid response_format.",
+          type: "invalid_request_error",
+          param: "response_format"
+        }
+      }
+    };
+  }
+  if (typeof next === "function") return next(info);
+  return translationAwareOpenAI(info);
+}
+
+test("Qatari Arabic send succeeds when the model rejects temperature like gpt-6.1-terra", async () => {
+  const seen = [];
+  const asked = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.TEMP");
+    },
+    openaiRequest: (info) => {
+      asked.push(info.payload);
+      return gpt61TerraOpenAI(info, (request) => {
+        const parts = openaiContent(request);
+        if (/Qatari\/Gulf Arabic/.test(parts.system) && /We will check with our delivery team/.test(parts.user)) {
+          return modelBody(JSON.stringify({ translation: "راح نتأكد مع فريق التوصيل." }));
+        }
+        if (/back into English/.test(parts.system)) {
+          return modelBody(JSON.stringify({ translation: "We will check with our delivery team." }));
+        }
+        return translationAwareOpenAI(request);
+      });
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.TEMP1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.TEMPIMG", {
+      type: "image",
+      image: { id: "media-temp", mime_type: "image/jpeg", caption: "Red roses please" }
+    }));
+    await req(port, "POST", "/webhook", contactWebhook("97455551212", "wamid.TEMPCARD", [{
+      name: { formatted_name: "Lina" },
+      phones: [{ phone: "+97455550000", type: "CELL" }]
+    }]));
+    const arabicMode = await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", replyLang: "ar" }), auth);
+    assert.equal(arabicMode.status, 200);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "We will check with our delivery team"
+    }), auth);
+    assert.equal(sent.status, 200);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    assert.equal(outbound[outbound.length - 1], "راح نتأكد مع فريق التوصيل.");
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
+    assert.equal(agent.originalEnglish, "We will check with our delivery team");
+    const translationAsks = asked.filter((payload) => payload && payload.messages && /Translate this Grafton Flowers/.test(payload.messages[0].content));
+    assert.ok(translationAsks.length >= 1);
+    for (const payload of asked) {
+      assert.equal(Object.prototype.hasOwnProperty.call(payload, "temperature"), false);
+      assert.equal(payload.model, "gpt-6.1-terra");
+      assert.equal(typeof payload.messages[0].content, "string");
+      assert.equal(typeof payload.messages[1].content, "string");
+    }
+    const outboundAsk = translationAsks.find((payload) => /We will check with our delivery team/.test(payload.messages[1].content));
+    assert.ok(outboundAsk);
+    assert.doesNotMatch(outboundAsk.messages[1].content, /Red roses please|Contact: Lina|Lina/);
+    assert.match(outboundAsk.messages[1].content, /السلام عليكم/);
+    assert.equal(JSON.stringify(asked).includes("test-openai-key"), false);
+  });
+});
+
+test("a failed translation logs the OpenAI status and message without customer text", async () => {
+  const reasons = [];
+  const original = console.error;
+  console.error = (line) => reasons.push(String(line));
+  try {
+    await withServer({
+      inboxPassword: INBOX_PASSWORD,
+      accessToken: "unit-test-token",
+      openaiApiKey: "test-openai-key",
+      awaitBot: true,
+      catalog: BOT_CATALOG,
+      allowCatalogNetwork: false,
+      allowOpenAINetwork: false,
+      whatsappRequest: () => acceptedGraph("wamid.LOG"),
+      openaiRequest: (info) => {
+        const parts = openaiContent(info);
+        if (/Qatari\/Gulf Arabic/.test(parts.system) && /staff delivery check/.test(parts.user)) {
+          return {
+            status: 400,
+            body: {
+              error: {
+                message: "Unsupported parameter: 'temperature' is not supported with this model.",
+                type: "invalid_request_error",
+                param: "temperature",
+                code: "unsupported_parameter"
+              }
+            }
+          };
+        }
+        return translationAwareOpenAI(info);
+      }
+    }, async (port) => {
+      await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.LOG1", {
+        type: "text",
+        text: { body: "السلام عليكم" }
+      }));
+      const auth = await session(port, "inbox", INBOX_PASSWORD);
+      await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+      const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+        id: "wa:97455551212",
+        text: "This is a staff delivery check."
+      }), auth);
+      assert.equal(sent.status, 502);
+    });
+    assert.ok(reasons.some((line) => line === "translation fallback: model_error 400 Unsupported parameter: 'temperature' is not supported with this model."));
+    assert.equal(reasons.some((line) => /staff delivery check|97455551212|test-openai-key|السلام عليكم/.test(line)), false);
+  } finally {
+    console.error = original;
+  }
+});
+
+test("translation retries once after a timeout and still sends the Arabic reply", async () => {
+  let outboundCalls = 0;
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.RETRY");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /The roses are ready/.test(parts.user)) {
+        outboundCalls += 1;
+        if (outboundCalls === 1) return Promise.reject(new Error("timeout"));
+        return modelBody(JSON.stringify({ translation: "الورد جاهز." }));
+      }
+      if (/back into English/.test(parts.system)) {
+        return modelBody(JSON.stringify({ translation: "The roses are ready." }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.RETRY1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(outboundCalls, 2);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    assert.equal(outbound[outbound.length - 1], "الورد جاهز.");
+  });
+});
+
+test("a back-translation API error still sends the first Arabic translation", async () => {
+  const seen = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.BACKFAIL");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (/back into English/.test(parts.system)) {
+        return Promise.reject(new Error("timeout"));
+      }
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /The roses are ready/.test(parts.user)) {
+        return modelBody(JSON.stringify({ translation: "الورد جاهز." }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.BACKFAIL1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), auth);
+    assert.equal(sent.status, 200);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    assert.equal(outbound[outbound.length - 1], "الورد جاهز.");
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
+    assert.equal(agent.originalEnglish, "The roses are ready.");
   });
 });
