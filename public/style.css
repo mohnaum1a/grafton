@@ -73,6 +73,7 @@ button.badge.label{border:0;cursor:pointer;font-size:11px;font-weight:700;line-h
 .msg .translated{font-weight:600}
 .msg .original{margin-top:6px;font-size:12px;color:#3f5348;white-space:pre-wrap}
 .msg .sent-text{white-space:pre-wrap}
+.bidi-line{unicode-bidi:plaintext;text-align:start}
 .lang-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0}
 .lang-label{font-size:12px;font-weight:700;color:#3f5348}
 .lang-row .seg button{padding:6px 10px;font-size:12px}

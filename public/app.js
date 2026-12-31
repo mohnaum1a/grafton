@@ -56,6 +56,17 @@
       : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   };
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  function hasArabicText(text) {
+    return /[\u0600-\u06FF]/.test(String(text || ""));
+  }
+  function bidiHtml(text, className) {
+    const value = String(text == null ? "" : text);
+    if (!hasArabicText(value)) {
+      return className ? '<div class="' + className + '">' + esc(value) + "</div>" : esc(value);
+    }
+    const lines = value.split("\n").map((line) => '<div class="bidi-line" dir="auto">' + (line ? esc(line) : "<br>") + "</div>").join("");
+    return className ? '<div class="' + className + '">' + lines + "</div>" : lines;
+  }
   function imageCaption(m) {
     if (!m) return "";
     if (m.image && typeof m.image.caption === "string") return m.image.caption;
@@ -459,9 +470,11 @@
     } else if (m.link) {
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else if (m.from === "customer" && m.translation) {
-      body = '<div class="translated">' + esc(m.translation) + '</div><div class="original" dir="rtl">' + esc(m.text) + "</div>";
+      body = '<div class="translated">' + esc(m.translation) + "</div>" + bidiHtml(m.text, "original");
     } else if (m.from === "agent" && m.originalEnglish) {
-      body = '<div class="sent-text" dir="rtl">' + esc(m.text) + '</div><div class="original">' + esc(m.originalEnglish) + "</div>";
+      body = bidiHtml(m.text, "sent-text") + '<div class="original">' + esc(m.originalEnglish) + "</div>";
+    } else if (hasArabicText(m.text)) {
+      body = bidiHtml(m.text);
     } else {
       body = esc(m.text);
     }
@@ -545,13 +558,13 @@
   function captionBlock(shown, original, m, className) {
     const cls = className || "photo-caption";
     if (m && m.from === "agent" && m.originalEnglish) {
-      return (shown ? '<div class="' + cls + '" dir="rtl">' + esc(shown) + "</div>" : "") +
+      return (shown ? bidiHtml(shown, cls) : "") +
         '<div class="original">' + esc(m.originalEnglish) + "</div>";
     }
     if (m && m.from === "customer" && m.translation && original && original !== shown) {
-      return '<div class="' + cls + '">' + esc(shown) + '</div><div class="original" dir="rtl">' + esc(original) + "</div>";
+      return '<div class="' + cls + '">' + esc(shown) + "</div>" + bidiHtml(original, "original");
     }
-    return shown ? '<div class="' + cls + '">' + esc(shown) + "</div>" : "";
+    return shown ? (hasArabicText(shown) ? bidiHtml(shown, cls) : '<div class="' + cls + '">' + esc(shown) + "</div>") : "";
   }
 
   function modeControls(human) {

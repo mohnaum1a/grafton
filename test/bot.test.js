@@ -785,6 +785,71 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
   })), /Do not leave leftover English/);
 });
 
+test("protected times, product names, and leftover fragments stay atomic", () => {
+  const catalog = CATALOG.concat([{ name: "100 Red Rose Vase", priceQar: 350 }]);
+  const summary = [
+    "Order summary",
+    "Delivery: 10:00 AM",
+    "100 Red Rose Vase × 1",
+    "Call 97400000000",
+    "Order #GFTN-1001"
+  ].join("\n");
+  const packed = bot.protectTranslationTokens(summary, catalog);
+  assert.match(packed.text, /⟦T\d+⟧/);
+  assert.doesNotMatch(packed.text, /10:00 AM/);
+  assert.doesNotMatch(packed.text, /100 Red Rose Vase/);
+  assert.doesNotMatch(packed.text, /97400000000/);
+  assert.equal(packed.text.split("\n").length, 5);
+  assert.ok(packed.tokens.some((item) => item.value === "10:00 AM" && item.kind === "time"));
+  assert.ok(packed.tokens.some((item) => item.value === "100 Red Rose Vase" && item.kind === "product"));
+  assert.equal(packed.tokens.some((item) => item.value === "8:45pm"), false);
+  const compact = bot.protectTranslationTokens("Please deliver at 8:45pm or 10 AM on 31/12/2026.", catalog);
+  assert.ok(compact.tokens.some((item) => item.value === "8:45pm"));
+  assert.ok(compact.tokens.some((item) => item.value === "10 AM"));
+  assert.ok(compact.tokens.some((item) => item.value === "31/12/2026"));
+  const restored = bot.restoreTranslationTokens(
+    packed.tokens.reduce((text, token) => text + token.placeholder + " ", "ملخص "),
+    packed
+  );
+  assert.equal(restored.ok, true);
+  assert.match(restored.text, /10:00 AM/);
+  assert.match(restored.text, /100 Red Rose Vase/);
+  const missing = bot.restoreTranslationTokens("ملخص الطلب جاهز.", packed);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.text, "");
+
+  const badSummary = [
+    "ملخص الطلب",
+    "التوصيل: 10:00 AM",
+    "مزهرية ورد أحمر × 1",
+    "اتصل 97400000000",
+    "الطلب #GFTN-1001",
+    "100 Red Rose Vase 00 AM"
+  ].join("\n");
+  assert.equal(bot.validTranslation(summary, badSummary, "en-ar", catalog), false);
+  assert.equal(bot.hasTrailingDuplicateFragments(summary, badSummary, catalog), true);
+  const goodSummary = [
+    "ملخص الطلب",
+    "التوصيل: 10:00 AM",
+    "100 Red Rose Vase × 1",
+    "اتصل 97400000000",
+    "الطلب #GFTN-1001"
+  ].join("\n");
+  assert.equal(bot.validTranslation(summary, goodSummary, "en-ar", catalog), true);
+  assert.equal((goodSummary.match(/100 Red Rose Vase/g) || []).length, 1);
+
+  const times = "Please deliver at 9:52 PM or 8:45 PM. Call 97400000000.";
+  const badTimes = "يرجى التوصيل الساعة 9:52 PM أو 8:45 PM 52 PM 45 PM";
+  assert.equal(bot.validTranslation(times, badTimes, "en-ar", catalog), false);
+  assert.equal(bot.hasTrailingDuplicateFragments(times, badTimes, catalog), true);
+  const goodTimes = "يرجى التوصيل الساعة 9:52 PM أو 8:45 PM. اتصل 97400000000.";
+  assert.equal(bot.validTranslation(times, goodTimes, "en-ar", catalog), true);
+  const packedTimes = bot.protectTranslationTokens(times, catalog);
+  assert.doesNotMatch(packedTimes.text, /9:52 PM/);
+  assert.doesNotMatch(packedTimes.text, /8:45 PM/);
+  assert.equal(packedTimes.tokens.filter((item) => item.kind === "time").map((item) => item.value).join("|"), "9:52 PM|8:45 PM");
+});
+
 test("Gulf dialect translation prompts include glossary, shop context, and recent chat", () => {
   const fixture = require("./fixtures/gulf-card-line.json");
   const toEnglish = bot.buildTranslateRequest({
