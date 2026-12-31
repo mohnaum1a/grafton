@@ -711,6 +711,7 @@ test("the inbox page shows a WhatsApp reply composer and the unconfigured messag
     assert.match(js, /Send payment link/);
     assert.match(js, /Qatari Arabic/);
     assert.match(js, /This reply will be translated to Qatari Arabic on Send/);
+    assert.match(js, /Translation unavailable, retrying/);
     assert.match(js, /source === "whatsapp"/);
     assert.doesNotMatch(js, /does not send a reply/);
     assert.doesNotMatch(js, /6663 5344|66635344/);
@@ -4739,6 +4740,7 @@ function translationAwareOpenAI(info, next) {
       "السلام عليكم": "Hello",
       "كل عام وأنت بخير يا أمي": "Happy birthday Mum",
       "أبي أطلب ورد اليوم": "I want to order flowers today",
+      "ممكن اشوف الكرت اذا جهز": "Can I see the card if it's ready?",
       [GULF_CARD_LINE.arabic]: GULF_CARD_LINE.english
     };
     return modelBody(JSON.stringify({ translation: mapped[target] || ("Translated: " + target) }));
@@ -4846,16 +4848,18 @@ test("incoming Arabic still stores and shows the original when OpenAI is unavail
   }, async (port, dir) => {
     const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.ARDOWN", {
       type: "text",
-      text: { body: "السلام عليكم" }
+      text: { body: "ممكن اشوف الكرت اذا جهز" }
     }));
     assert.equal(posted.status, 200);
     assert.equal(posted.body.toString("utf8"), "EVENT_RECEIVED");
     assert.equal(fs.existsSync(path.join(dir, "translations.jsonl")), false);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
     const customer = listed.chats[0].messages.find((item) => item.from === "customer");
-    assert.equal(customer.text, "السلام عليكم");
+    assert.equal(customer.text, "ممكن اشوف الكرت اذا جهز");
     assert.equal(customer.translation, undefined);
+    assert.equal(customer.translationPending, true);
     assert.equal(listed.chats[0].customerLang, "ar");
+    assert.equal(JSON.stringify(listed).includes("what card"), false);
   });
 });
 
@@ -6334,5 +6338,135 @@ test("a back-translation API error still sends the first Arabic translation", as
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
     assert.equal(agent.originalEnglish, "The roses are ready.");
+  });
+});
+
+test("the card-ready Arabic question is translated in full and a failed model never shows a glossary guess", async () => {
+  const asked = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.CARDQ"),
+    openaiRequest: (info) => {
+      asked.push(info.payload);
+      return gpt61TerraOpenAI(info);
+    }
+  }, async (port, dir) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARDQ1", {
+      type: "text",
+      text: { body: "ممكن اشوف الكرت اذا جهز" }
+    }));
+    assert.equal(posted.status, 200);
+    const translations = fs.readFileSync(path.join(dir, "translations.jsonl"), "utf8");
+    assert.match(translations, /Can I see the card if it's ready\?/);
+    assert.doesNotMatch(translations, /what card/);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const customer = listed.chats[0].messages.find((item) => item.text === "ممكن اشوف الكرت اذا جهز");
+    assert.equal(customer.translation, "Can I see the card if it's ready?");
+    assert.equal(customer.translationPending, undefined);
+    const cardAsk = asked.find((payload) => payload && payload.messages && /customer message from Arabic/.test(payload.messages[0].content));
+    assert.ok(cardAsk);
+    assert.equal(Object.prototype.hasOwnProperty.call(cardAsk, "temperature"), false);
+  });
+});
+
+test("a failed incoming translation shows the original and retries instead of a partial guess", async () => {
+  let failModel = true;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.CARDFAIL"),
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (failModel && /customer message from Arabic/.test(parts.system)) {
+        return {
+          status: 400,
+          body: {
+            error: {
+              message: "Unsupported parameter: 'temperature' is not supported with this model.",
+              type: "invalid_request_error"
+            }
+          }
+        };
+      }
+      if (/customer message from Arabic/.test(parts.system) && /ممكن اشوف الكرت اذا جهز/.test(parts.user)) {
+        return modelBody(JSON.stringify({ translation: "what card" }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port, dir) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARDFAIL1", {
+      type: "text",
+      text: { body: "ممكن اشوف الكرت اذا جهز" }
+    }));
+    assert.equal(posted.status, 200);
+    assert.equal(fs.existsSync(path.join(dir, "translations.jsonl")), false);
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const pending = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const waiting = pending.chats[0].messages.find((item) => item.from === "customer");
+    assert.equal(waiting.text, "ممكن اشوف الكرت اذا جهز");
+    assert.equal(waiting.translation, undefined);
+    assert.equal(waiting.translationPending, true);
+    failModel = false;
+    await req(port, "GET", "/api/messages", null, auth);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const customer = listed.chats[0].messages.find((item) => item.from === "customer");
+    assert.equal(customer.translation, undefined);
+    assert.equal(customer.translationPending, true);
+    const stored = fs.existsSync(path.join(dir, "translations.jsonl")) ? fs.readFileSync(path.join(dir, "translations.jsonl"), "utf8") : "";
+    assert.doesNotMatch(stored, /what card/);
+  });
+});
+
+test("an incoming Arabic translation is retried on view after the model recovers", async () => {
+  let failModel = true;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.CARDRETRY"),
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      if (failModel && /customer message from Arabic/.test(parts.system)) {
+        return { status: 500, body: { error: { message: "temporary model error" } } };
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.CARDRETRY1", {
+      type: "text",
+      text: { body: "ممكن اشوف الكرت اذا جهز" }
+    }));
+    assert.equal(posted.status, 200);
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    const pending = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const waiting = pending.chats[0].messages.find((item) => item.from === "customer");
+    assert.equal(waiting.translationPending, true);
+    failModel = false;
+    const translated = await waitFor(async () => {
+      const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+      const customer = listed.chats[0].messages.find((item) => item.from === "customer");
+      return customer && customer.translation === "Can I see the card if it's ready?" ? listed : null;
+    }, 4000);
+    assert.ok(translated);
+    const customer = translated.chats[0].messages.find((item) => item.from === "customer");
+    assert.equal(customer.text, "ممكن اشوف الكرت اذا جهز");
+    assert.equal(customer.translation, "Can I see the card if it's ready?");
+    assert.equal(customer.translationPending, undefined);
   });
 });

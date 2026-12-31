@@ -422,6 +422,28 @@ function englishStandIn(text) {
   return value;
 }
 
+function confidentEnglishStandIn(text) {
+  const value = String(text || "").trim();
+  if (!value || !hasArabic(value)) return "";
+  const plain = stripArabicMarks(value);
+  if (isArabicGreeting(plain)) return "Hello";
+  if (/^(?:شكرا|شكراً|مشكور|مشكورين|تسلم|تسلمين|كل الشكر)(?:\s+(?:لك|لكم|جزيلا|جزيلاً))?[.!؟?\s]*$/.test(plain)) return "Thank you";
+  if (/^(?:اوكي|أوكي|اوك|تم|طيب)[.!؟?\s]*$/.test(plain)) return "Ok";
+  if (/^(?:نعم|اي|أي|ايوه|أيوه|ايه|أيه|تمام|حسنا|حسناً)[.!؟?\s]*$/.test(plain)) return "yes";
+  if (/^(?:لا|لأ|لاء)[.!؟?\s]*$/.test(plain)) return "no";
+  return "";
+}
+
+function translationIsFragment(source, translated) {
+  const src = String(source || "");
+  const out = String(translated || "").trim();
+  if (!src || !out || !hasArabic(src)) return false;
+  if (confidentEnglishStandIn(src)) return false;
+  if (arabicLetterCount(src) < 14) return false;
+  const words = out.split(/\s+/).filter((word) => /[A-Za-z]/.test(word));
+  return words.length > 0 && words.length <= 2;
+}
+
 function shouldTranslateOutgoing(replyLang, text, link) {
   if (link === true) return false;
   if (normalizeLang(replyLang) !== "ar") return false;
@@ -863,6 +885,7 @@ function validTranslation(source, translated, direction, catalog) {
   const text = clipText(translated, 4096);
   if (!text) return false;
   if (!translationKeepsFacts(source, text, catalog)) return false;
+  if (direction !== "en-ar" && translationIsFragment(source, text)) return false;
   if (direction === "en-ar" && /[A-Za-z]/.test(String(source || "")) && !hasArabic(text)) return false;
   if (direction === "en-ar" && !translationIsCleanArabic(source, text, catalog)) return false;
   if (direction === "en-ar" && hasTrailingDuplicateFragments(source, text, catalog)) return false;
@@ -2326,6 +2349,8 @@ module.exports = {
   normalizeLang,
   nextCustomerLang,
   englishStandIn,
+  confidentEnglishStandIn,
+  translationIsFragment,
   shouldTranslateOutgoing,
   buildTranslateRequest,
   translateContextLines,

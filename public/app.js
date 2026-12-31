@@ -471,6 +471,8 @@
       body = 'Payment link:<br><a href="' + esc(m.text) + '" target="_blank" rel="noopener">' + esc(m.text) + "</a>";
     } else if (m.from === "customer" && m.translation) {
       body = '<div class="translated">' + esc(m.translation) + "</div>" + bidiHtml(m.text, "original");
+    } else if (m.from === "customer" && m.translationPending) {
+      body = bidiHtml(m.text) + '<div class="original">Translation unavailable, retrying</div>';
     } else if (m.from === "agent" && m.originalEnglish) {
       body = bidiHtml(m.text, "sent-text") + '<div class="original">' + esc(m.originalEnglish) + "</div>";
     } else if (hasArabicText(m.text)) {
@@ -563,6 +565,10 @@
     }
     if (m && m.from === "customer" && m.translation && original && original !== shown) {
       return '<div class="' + cls + '">' + esc(shown) + "</div>" + bidiHtml(original, "original");
+    }
+    if (m && m.from === "customer" && m.translationPending && original) {
+      return (hasArabicText(original) ? bidiHtml(original, cls) : '<div class="' + cls + '">' + esc(original) + "</div>") +
+        '<div class="original">Translation unavailable, retrying</div>';
     }
     return shown ? (hasArabicText(shown) ? bidiHtml(shown, cls) : '<div class="' + cls + '">' + esc(shown) + "</div>") : "";
   }
