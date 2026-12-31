@@ -690,24 +690,28 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
     text: "كل عام وأنت بخير يا أمي"
   });
   assert.equal(toEnglish.model, "gpt-6.1-terra");
+  assert.equal(toEnglish.temperature, 0);
   assert.match(JSON.stringify(toEnglish), /clear English/);
   const toArabic = bot.buildTranslateRequest({
     model: "",
     direction: "en-ar",
     text: "Pastel is QAR 460. https://graftonflowersqatar.com/"
   });
+  assert.equal(toArabic.temperature, 0);
   assert.match(JSON.stringify(toArabic), /Qatari\/Gulf Arabic/);
   assert.match(JSON.stringify(toArabic), /not stiff textbook Modern Standard Arabic/);
   assert.match(JSON.stringify(toArabic), /exactly as they appear/);
   assert.match(JSON.stringify(toArabic), /do not transliterate product names into Arabic script/);
   assert.match(JSON.stringify(toArabic), /do not convert digits to Arabic-Indic numerals/);
   assert.match(JSON.stringify(toArabic), /QAR 350/);
+  assert.match(JSON.stringify(toArabic), /Never add, drop, or soften facts/);
   const botArabic = bot.buildTranslateRequest({
     model: "",
     direction: "en-ar",
     bot: true,
     text: "Melia is QAR 350."
   });
+  assert.equal(botArabic.temperature, 0);
   assert.match(JSON.stringify(botArabic), /automated WhatsApp bot reply/);
   assert.match(JSON.stringify(botArabic), /Keep product names, QAR prices/);
   assert.equal(bot.parseTranslation("{\"translation\":\"Happy birthday Mum\"}"), "Happy birthday Mum");
@@ -779,6 +783,79 @@ test("translation requests keep Qatari tone instructions and preserved facts", (
     bot: true,
     text: "You're welcome!"
   })), /Do not leave leftover English/);
+});
+
+test("Gulf dialect translation prompts include glossary, shop context, and recent chat", () => {
+  const fixture = require("./fixtures/gulf-card-line.json");
+  const toEnglish = bot.buildTranslateRequest({
+    model: "gpt-6.1-terra",
+    direction: "ar-en",
+    text: fixture.arabic,
+    context: fixture.context
+  });
+  const englishBlob = JSON.stringify(toEnglish);
+  assert.equal(toEnglish.temperature, 0);
+  assert.equal(toEnglish.model, "gpt-6.1-terra");
+  assert.match(englishBlob, /Gulf\/Qatari colloquial WhatsApp Arabic/);
+  assert.match(englishBlob, /Prefer the Gulf\/Qatari dialect meaning over Modern Standard Arabic/);
+  assert.match(englishBlob, /Translate the meaning, not word-by-word/);
+  assert.match(englishBlob, /unvowelled, misspelled, mixed with English, or written in Arabizi/);
+  assert.match(englishBlob, /سيده\/سيدا = straight/);
+  assert.match(englishBlob, /مب\/مو = not/);
+  assert.match(englishBlob, /ابي\/أبغى = I want/);
+  assert.match(englishBlob, /شلون = how/);
+  assert.match(englishBlob, /شنو\/شو = what/);
+  assert.match(englishBlob, /وين = where/);
+  assert.match(englishBlob, /وايد = a lot/);
+  assert.match(englishBlob, /زين = good/);
+  assert.match(englishBlob, /الحين = now/);
+  assert.match(englishBlob, /باچر\/باكر = tomorrow/);
+  assert.match(englishBlob, /عقب = after/);
+  assert.match(englishBlob, /كم\/بكم\/على كم = how much/);
+  assert.match(englishBlob, /يبغى\/يبي = wants/);
+  assert.match(englishBlob, /خلاص = done\/ok/);
+  assert.match(englishBlob, /خطين = two lines/);
+  assert.match(englishBlob, /سطر = line \(card text\)/);
+  assert.match(englishBlob, /بطاقة\/كرت = card/);
+  assert.match(englishBlob, /المستلم = recipient/);
+  assert.match(englishBlob, /توصيل = delivery/);
+  assert.match(englishBlob, /فلوس = money/);
+  assert.match(englishBlob, /بوكيه = bouquet/);
+  assert.match(englishBlob, /ورد = flowers/);
+  assert.match(englishBlob, /gift card message wording/);
+  assert.match(englishBlob, /arrangements, gift card message wording, delivery, recipient number, and payment/);
+  assert.match(toEnglish.messages[1].content, /Would you like to have a gift card message sent across/);
+  assert.match(toEnglish.messages[1].content, /How should the gift card message be written/);
+  assert.equal(bot.translateTargetText(toEnglish.messages[1].content), fixture.arabic);
+  assert.match(englishBlob, /short alternative in brackets/);
+  assert.equal(fixture.arabic, "اكتبها سيده مب خطين");
+  assert.equal(fixture.english, "Write it straight (in one line), not two lines.");
+  assert.equal(fixture.wrongEnglish, "Write it for a lady, not two lines.");
+
+  const longContext = [];
+  for (let i = 0; i < 8; i++) longContext.push({ from: i % 2 ? "agent" : "customer", text: "line " + i });
+  const clipped = bot.buildTranslateRequest({
+    direction: "ar-en",
+    text: fixture.arabic,
+    context: longContext
+  });
+  assert.doesNotMatch(clipped.messages[1].content, /line 0/);
+  assert.doesNotMatch(clipped.messages[1].content, /line 1/);
+  assert.match(clipped.messages[1].content, /line 2/);
+  assert.match(clipped.messages[1].content, /line 7/);
+
+  const back = bot.buildTranslateRequest({
+    direction: "ar-en",
+    text: "الورد جاهز.",
+    backTranslate: true
+  });
+  assert.equal(back.temperature, 0);
+  assert.match(back.messages[0].content, /back into English/);
+  assert.equal(back.messages[1].content, "الورد جاهز.");
+  assert.equal(bot.meaningDiffers("Pastel is QAR 460.", "Pastel is QAR 460."), false);
+  assert.equal(bot.meaningDiffers("Pastel is QAR 460.", "Pastel is QAR 350."), true);
+  assert.equal(bot.meaningDiffers("This arrangement is sold out.", "This arrangement is available."), true);
+  assert.equal(bot.meaningDiffers("Delivery is at 6 pm.", "Delivery is at 8 pm."), true);
 });
 
 test("thanks, ok, already-sent notes, yes-no checks, and complaints get short staff-like replies", () => {

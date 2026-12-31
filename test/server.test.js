@@ -6,6 +6,8 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 const { createServer } = require("../server");
+const bot = require("../bot");
+const GULF_CARD_LINE = require("./fixtures/gulf-card-line.json");
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -4719,16 +4721,22 @@ function arabicKeepingFacts(english) {
 
 function translationAwareOpenAI(info, next) {
   const parts = openaiContent(info);
+  const target = bot.translateTargetText(parts.user) || parts.user;
+  if (/back into English/.test(parts.system)) {
+    const latin = String(parts.user || "").replace(/[\u0600-\u06FF]/g, " ").replace(/[^\x00-\x7F]/g, " ").replace(/\s+/g, " ").trim();
+    return modelBody(JSON.stringify({ translation: latin || "ok" }));
+  }
   if (/customer message from Arabic/.test(parts.system)) {
     const mapped = {
       "السلام عليكم": "Hello",
       "كل عام وأنت بخير يا أمي": "Happy birthday Mum",
-      "أبي أطلب ورد اليوم": "I want to order flowers today"
+      "أبي أطلب ورد اليوم": "I want to order flowers today",
+      [GULF_CARD_LINE.arabic]: GULF_CARD_LINE.english
     };
-    return modelBody(JSON.stringify({ translation: mapped[parts.user] || ("Translated: " + parts.user) }));
+    return modelBody(JSON.stringify({ translation: mapped[target] || ("Translated: " + target) }));
   }
   if (/Qatari\/Gulf Arabic/.test(parts.system)) {
-    return modelBody(JSON.stringify({ translation: arabicKeepingFacts(parts.user) }));
+    return modelBody(JSON.stringify({ translation: arabicKeepingFacts(target) }));
   }
   if (typeof next === "function") return next(info);
   return modelBody(JSON.stringify({ messages: ["Hello, good afternoon.", "How can I help you?"] }));
@@ -4765,6 +4773,50 @@ test("incoming Arabic is translated for agents and the original text is kept", a
     assert.equal(chat.customerLang, "ar");
     assert.equal(chat.replyLang, "ar");
     assert.equal(JSON.stringify(listed).includes("test-openai-key"), false);
+  });
+});
+
+test("Gulf dialect gift-card Arabic is translated with glossary, chat context, and temperature 0", async () => {
+  const asked = [];
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.GULF"),
+    openaiRequest: (info) => {
+      asked.push(info.payload);
+      return translationAwareOpenAI(info);
+    }
+  }, async (port, dir) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.GULF1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const posted = await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.GULF2", {
+      type: "text",
+      text: { body: GULF_CARD_LINE.arabic }
+    }));
+    assert.equal(posted.status, 200);
+    const translations = fs.readFileSync(path.join(dir, "translations.jsonl"), "utf8");
+    assert.match(translations, /Write it straight \(in one line\), not two lines\./);
+    assert.doesNotMatch(translations, /Write it for a lady/);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, await session(port, "inbox", INBOX_PASSWORD))).body.toString("utf8"));
+    const card = listed.chats[0].messages.find((item) => item.text === GULF_CARD_LINE.arabic);
+    assert.equal(card.translation, GULF_CARD_LINE.english);
+    const gulfAsk = asked.find((payload) => payload && payload.messages && /customer message from Arabic/.test(payload.messages[0].content) && bot.translateTargetText(payload.messages[1].content) === GULF_CARD_LINE.arabic);
+    assert.ok(gulfAsk);
+    assert.equal(gulfAsk.temperature, 0);
+    assert.equal(gulfAsk.model, "gpt-6.1-terra");
+    assert.match(gulfAsk.messages[0].content, /سيده\/سيدا = straight/);
+    assert.match(gulfAsk.messages[0].content, /مب\/مو = not/);
+    assert.match(gulfAsk.messages[0].content, /Gulf\/Qatari colloquial WhatsApp Arabic/);
+    assert.match(gulfAsk.messages[1].content, /gift card message wording/);
+    assert.match(gulfAsk.messages[1].content, /السلام عليكم/);
+    assert.equal(JSON.stringify(asked).includes("test-openai-key"), false);
   });
 });
 
@@ -4887,6 +4939,60 @@ test("the reply language toggle can keep an English send as typed", async () => 
     }), auth);
     assert.equal(asTyped.status, 200);
     assert.equal(seen[seen.length - 1].text.body, "الورد جاهز");
+  });
+});
+
+test("outgoing Qatari translation is back-translated and regenerated once when the meaning drifts", async () => {
+  const asked = [];
+  let arabicAttempts = 0;
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: () => acceptedGraph("wamid.BACK"),
+    openaiRequest: (info) => {
+      asked.push(info.payload);
+      const parts = openaiContent(info);
+      if (/back into English/.test(parts.system)) {
+        if (arabicAttempts === 1) return modelBody(JSON.stringify({ translation: "The roses are sold out." }));
+        return modelBody(JSON.stringify({ translation: "The roses are ready." }));
+      }
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /The roses are ready/.test(parts.user)) {
+        arabicAttempts += 1;
+        if (arabicAttempts === 1) return modelBody(JSON.stringify({ translation: "الورد خلص." }));
+        return modelBody(JSON.stringify({ translation: "الورد جاهز." }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97455551212", "wamid.BACK1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97455551212", mode: "human" }), auth);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97455551212",
+      text: "The roses are ready."
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(arabicAttempts, 2);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
+    assert.equal(agent.text, "الورد جاهز.");
+    assert.equal(agent.originalEnglish, "The roses are ready.");
+    const outboundAsk = asked.filter((payload) => payload && payload.messages && /Qatari\/Gulf Arabic/.test(payload.messages[0].content) && /The roses are ready/.test(payload.messages[1].content));
+    assert.ok(outboundAsk.length >= 2);
+    assert.equal(outboundAsk[0].temperature, 0);
+    assert.match(outboundAsk[0].messages[0].content, /Never add, drop, or soften facts/);
+    assert.match(outboundAsk[0].messages[1].content, /السلام عليكم/);
+    const backAsk = asked.find((payload) => payload && payload.messages && /back into English/.test(payload.messages[0].content));
+    assert.ok(backAsk);
+    assert.equal(backAsk.temperature, 0);
   });
 });
 
