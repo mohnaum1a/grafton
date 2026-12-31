@@ -4696,27 +4696,35 @@ function openaiContent(info) {
 function arabicKeepingFacts(english) {
   const src = String(english || "");
   const kept = [];
-  const urls = src.match(/https?:\/\/[^\s)]+/gi) || [];
+  const placeholders = src.match(/⟦T\d+⟧|\[\[KEEP\d+\]\]/g) || [];
+  for (const item of placeholders) kept.push(item);
+  const plain = src.replace(/⟦T\d+⟧|\[\[KEEP\d+\]\]/g, " ");
+  const urls = plain.match(/https?:\/\/[^\s)]+/gi) || [];
   for (const url of urls) kept.push(url.replace(/[.,;:]+$/, ""));
-  const www = src.match(/\bwww\.[^\s)]+/gi) || [];
+  const www = plain.match(/\bwww\.[^\s)]+/gi) || [];
   for (const url of www) kept.push(url.replace(/[.,;:]+$/, ""));
-  const prices = src.match(/QAR\s*\d+/gi) || [];
+  const prices = plain.match(/QAR\s*\d+/gi) || [];
   for (const price of prices) kept.push(price);
-  const phones = src.match(/\+?\d[\d\s-]{6,20}\d/g) || [];
+  const phones = plain.match(/\+?\d[\d\s-]{6,20}\d/g) || [];
   for (const phone of phones) kept.push(phone);
-  const orders = src.match(/#?[A-Z]{2,}[A-Z0-9]*-\d+/g) || [];
+  const orders = plain.match(/#?[A-Z]{2,}[A-Z0-9]*-\d+/g) || [];
   for (const order of orders) kept.push(order);
-  for (const name of ["Pastel", "Cruz", "Pearl", "Melia", "Savannah", "Red Lacey"]) {
-    if (new RegExp("\\b" + name + "\\b").test(src) && kept.indexOf(name) === -1) kept.push(name);
+  for (const name of ["Pastel", "Cruz", "Pearl", "Melia", "Savannah", "Red Lacey", "100 Red Rose Vase"]) {
+    if (plain.indexOf(name) !== -1 && kept.indexOf(name) === -1) kept.push(name);
   }
-  const digits = src.match(/\d+/g) || [];
+  const times = plain.match(/\b\d{1,2}:\d{2}(?:\s*[AaPp]\.?[Mm]\.?)?|\b\d{1,2}\s*[AaPp]\.?[Mm]\.?/g) || [];
+  for (const stamp of times) kept.push(stamp);
+  const digits = plain.match(/\d+/g) || [];
   for (const amount of digits) {
     if (kept.join(" ").indexOf(amount) === -1) kept.push(amount);
   }
-  if (/\bAM\b/.test(src)) kept.push("AM");
-  if (/\bpm\b/i.test(src)) kept.push("pm");
-  if (/WhatsApp/i.test(src)) kept.push("WhatsApp");
-  return ("أكيد، " + kept.join(" ") + " تمام.").replace(/\s+/g, " ").trim();
+  if (/\bAM\b/.test(plain)) kept.push("AM");
+  if (/\bpm\b/i.test(plain)) kept.push("pm");
+  if (/WhatsApp/i.test(plain)) kept.push("WhatsApp");
+  if (src.indexOf("\n") !== -1) {
+    return src.split("\n").map((line) => (line.trim() ? arabicKeepingFacts(line) : "")).join("\n");
+  }
+  return ("أكيد، " + kept.join(" ") + " تمام.").replace(/[^\S\n]+/g, " ").trim();
 }
 
 function translationAwareOpenAI(info, next) {
@@ -4878,15 +4886,15 @@ test("an English reply is translated to Qatari Arabic on Send and both texts sta
     }), auth);
     assert.equal(sent.status, 200);
     const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
-    assert.equal(outbound[outbound.length - 1], arabicKeepingFacts("The roses are ready. Pastel is QAR 460."));
     assert.match(outbound[outbound.length - 1], /Pastel/);
     assert.match(outbound[outbound.length - 1], /QAR 460/);
     assert.match(outbound[outbound.length - 1], /[\u0600-\u06FF]/);
     assert.doesNotMatch(outbound[outbound.length - 1], /\b(?:The|roses|are|ready)\b/);
     assert.doesNotMatch(outbound[outbound.length - 1], /[٠-٩]/);
+    assert.equal((outbound[outbound.length - 1].match(/Pastel/g) || []).length, 1);
     const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
     const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
-    assert.equal(agent.text, arabicKeepingFacts("The roses are ready. Pastel is QAR 460."));
+    assert.equal(agent.text, outbound[outbound.length - 1]);
     assert.equal(agent.originalEnglish, "The roses are ready. Pastel is QAR 460.");
     const stored = fs.readFileSync(path.join(dir, "replies.jsonl"), "utf8");
     assert.match(stored, /"originalEnglish":"The roses are ready. Pastel is QAR 460."/);
@@ -5012,7 +5020,7 @@ test("outgoing translation is rejected when English facts are rewritten", async 
     },
     openaiRequest: (info) => {
       const parts = openaiContent(info);
-      if (/Qatari\/Gulf Arabic/.test(parts.system) && /Melia is QAR 350/.test(parts.user)) {
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /Order/.test(parts.user) && /Call/.test(parts.user)) {
         return modelBody(JSON.stringify({ translation: "ميليا بـ ٣٥٠ ريال." }));
       }
       return translationAwareOpenAI(info);
@@ -5921,4 +5929,138 @@ test("shadow mode reads a recipient number from a contact card and sends nothing
     await close(server);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("outgoing Arabic keeps a timed order summary without leftover product or time fragments", async () => {
+  const seen = [];
+  let arabicAttempts = 0;
+  const source = [
+    "Order summary",
+    "Delivery: 10:00 AM",
+    "100 Red Rose Vase × 1",
+    "Call 97400000000"
+  ].join("\n");
+  const bad = [
+    "ملخص الطلب",
+    "التوصيل: 10:00 AM",
+    "مزهرية ورد أحمر × 1",
+    "اتصل 97400000000",
+    "100 Red Rose Vase 00 AM"
+  ].join("\n");
+  const good = [
+    "ملخص الطلب",
+    "التوصيل: 10:00 AM",
+    "100 Red Rose Vase × 1",
+    "اتصل 97400000000"
+  ].join("\n");
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG.concat([{ name: "100 Red Rose Vase", url: "https://graftonflowersqatar.com/en/product/red-rose-vase", image: "https://graftonflowersqatar.com/api/media/red-rose/640.webp", priceQar: 350 }]),
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.SUMMARY");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      const target = bot.translateTargetText(parts.user) || parts.user;
+      if (/back into English/.test(parts.system) && /ملخص الطلب/.test(parts.user)) {
+        return modelBody(JSON.stringify({ translation: source }));
+      }
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /Order summary/.test(target)) {
+        arabicAttempts += 1;
+        return modelBody(JSON.stringify({ translation: arabicAttempts === 1 ? bad : good }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97400000000", "wamid.SUM1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97400000000", mode: "human" }), auth);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97400000000",
+      text: source
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(arabicAttempts, 2);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    const arabic = outbound[outbound.length - 1];
+    assert.equal(arabic, good);
+    assert.equal(arabic.split("\n").length, 4);
+    assert.equal((arabic.match(/100 Red Rose Vase/g) || []).length, 1);
+    assert.match(arabic, /10:00 AM/);
+    assert.doesNotMatch(arabic, /00 AM$/);
+    assert.doesNotMatch(arabic, /مزهرية ورد أحمر/);
+    const listed = JSON.parse((await req(port, "GET", "/api/messages", null, auth)).body.toString("utf8"));
+    const agent = listed.chats[0].messages.filter((item) => item.from === "agent" && item.staffId !== "bot").pop();
+    assert.equal(agent.text, good);
+    assert.equal(agent.originalEnglish, source);
+    const js = (await req(port, "GET", "/app.js")).body.toString("utf8");
+    const css = (await req(port, "GET", "/style.css")).body.toString("utf8");
+    assert.match(js, /dir="auto"/);
+    assert.match(js, /bidi-line/);
+    assert.match(css, /unicode-bidi:\s*plaintext/);
+    assert.doesNotMatch(js, /sent-text" dir="rtl"/);
+  });
+});
+
+test("outgoing Arabic keeps both delivery times without trailing split fragments", async () => {
+  const seen = [];
+  let arabicAttempts = 0;
+  const source = "Please deliver at 9:52 PM or 8:45 PM. Call 97400000000.";
+  const bad = "يرجى التوصيل الساعة 9:52 PM أو 8:45 PM 52 PM 45 PM";
+  const good = "يرجى التوصيل الساعة 9:52 PM أو 8:45 PM. اتصل 97400000000.";
+  await withServer({
+    inboxPassword: INBOX_PASSWORD,
+    accessToken: "unit-test-token",
+    openaiApiKey: "test-openai-key",
+    awaitBot: true,
+    catalog: BOT_CATALOG,
+    allowCatalogNetwork: false,
+    allowOpenAINetwork: false,
+    whatsappRequest: (info) => {
+      seen.push(info.payload);
+      return acceptedGraph("wamid.TIMES");
+    },
+    openaiRequest: (info) => {
+      const parts = openaiContent(info);
+      const target = bot.translateTargetText(parts.user) || parts.user;
+      if (/back into English/.test(parts.system) && /يرجى التوصيل/.test(parts.user)) {
+        return modelBody(JSON.stringify({ translation: source }));
+      }
+      if (/Qatari\/Gulf Arabic/.test(parts.system) && /Please deliver at/.test(target)) {
+        arabicAttempts += 1;
+        return modelBody(JSON.stringify({ translation: arabicAttempts === 1 ? bad : good }));
+      }
+      return translationAwareOpenAI(info);
+    }
+  }, async (port) => {
+    await req(port, "POST", "/webhook", recentPayload("97400000000", "wamid.TIME1", {
+      type: "text",
+      text: { body: "السلام عليكم" }
+    }));
+    const auth = await session(port, "inbox", INBOX_PASSWORD);
+    await req(port, "POST", "/api/chat", JSON.stringify({ id: "wa:97400000000", mode: "human" }), auth);
+    const sent = await req(port, "POST", "/api/reply", JSON.stringify({
+      id: "wa:97400000000",
+      text: source
+    }), auth);
+    assert.equal(sent.status, 200);
+    assert.equal(arabicAttempts, 2);
+    const outbound = seen.filter((item) => item && item.text && item.text.body).map((item) => item.text.body);
+    const arabic = outbound[outbound.length - 1];
+    assert.equal(arabic, good);
+    assert.match(arabic, /9:52 PM/);
+    assert.match(arabic, /8:45 PM/);
+    assert.doesNotMatch(arabic, /52 PM 45 PM/);
+    assert.equal((arabic.match(/9:52 PM/g) || []).length, 1);
+    assert.equal((arabic.match(/8:45 PM/g) || []).length, 1);
+  });
 });

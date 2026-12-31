@@ -2627,22 +2627,24 @@ function createServer(options = {}) {
       const context = extra && Array.isArray(extra.context)
         ? extra.context
         : recentTranslateContext(extra && extra.phone, extra && extra.excludeText);
+      const packed = bot.protectTranslationTokens(source, catalog);
       let translated = "";
       for (let attempt = 0; attempt < 2; attempt++) {
         const payload = bot.buildTranslateRequest({
           model: configuredModel(),
-          text: attempt === 0 ? source : (source + "\n\nTranslate every remaining English word into Arabic. Keep only product names, QAR prices, URLs, order numbers, and phone numbers in English."),
+          text: attempt === 0 ? packed.text : (packed.text + "\n\nTranslate every remaining English word into Arabic. Keep every placeholder such as ⟦T0⟧ exactly. Keep only product names, QAR prices, URLs, order numbers, phone numbers, times, and dates in English."),
           direction,
           bot: extra && extra.bot === true,
           context
         });
         const next = await askTranslate(key, payload);
         if (!next) continue;
-        if (!bot.validTranslation(source, next, direction, catalog)) {
+        const restored = bot.restoreTranslationTokens(next, packed);
+        if (!restored.ok || !bot.validTranslation(source, restored.text, direction, catalog)) {
           console.error("translation fallback: invalid");
           continue;
         }
-        translated = next;
+        translated = restored.text;
         break;
       }
       if (!translated) return "";
@@ -2657,13 +2659,14 @@ function createServer(options = {}) {
       if (!back || !bot.meaningDiffers(source, back)) return translated;
       const regenPayload = bot.buildTranslateRequest({
         model: configuredModel(),
-        text: source,
+        text: packed.text,
         direction: "en-ar",
         bot: extra && extra.bot === true,
         context
       });
       const regenerated = await askTranslate(key, regenPayload);
-      if (regenerated && bot.validTranslation(source, regenerated, direction, catalog)) return regenerated;
+      const restoredRegen = bot.restoreTranslationTokens(regenerated, packed);
+      if (restoredRegen.ok && bot.validTranslation(source, restoredRegen.text, direction, catalog)) return restoredRegen.text;
       return translated;
     } catch (err) {
       console.error("translation fallback: " + (err && err.message === "timeout" ? "timeout" : "model_error"));

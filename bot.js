@@ -49,17 +49,20 @@ const AR_EN_PROMPT = [
   "If a dialect word is uncertain, a short alternative in brackets for staff is fine, for example: Write it straight (in one line), not two lines.",
   "Gulf dialect glossary: " + GULF_DIALECT_GLOSSARY + ".",
   SHOP_TRANSLATE_CONTEXT,
-  "Keep names, numbers, QAR prices, URLs, product names, and order details exactly.",
+  "Keep names, numbers, QAR prices, URLs, product names, times, dates, and order details exactly.",
   "If the message is a gift card note, translate the meaning and keep any names.",
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
 const KEEP_ENGLISH_FACTS = [
-  "Keep product names, QAR prices, URLs, payment links, order numbers, and phone numbers in English exactly as they appear.",
+  "Keep product names, QAR prices, URLs, payment links, order numbers, phone numbers, times, and dates in English exactly as they appear.",
   "Do not translate those items into Arabic, do not transliterate product names into Arabic script, and do not convert digits to Arabic-Indic numerals.",
   "Keep prices as Western digits plus QAR, for example Melia and QAR 350.",
   "Keep order numbers such as #GFTN-1234, phone numbers such as +974 3348 9933, and URLs verbatim.",
+  "Keep full times such as 10:00 AM, 9:52 PM, 8:45pm, and 10 AM as one piece. Do not split a time at the colon.",
+  "If the message contains placeholders such as ⟦T0⟧, copy each placeholder exactly once and do not translate, drop, split, or repeat it.",
+  "Keep catalogue product names in English exactly once, in the same place as the original.",
   "Translate every other English word into Arabic. Do not leave leftover English at the start, middle, or end of the Arabic sentence.",
-  "Do not append English words such as today, please, okay, or across after the Arabic."
+  "Do not append English words, numbers, times, or product names after the Arabic. Do not append English words such as today, please, okay, or across after the Arabic."
 ].join(" ");
 const KEEP_ENGLISH_MEANING = [
   "Keep the exact meaning. Never add, drop, or soften facts: prices, times, yes/no, and availability.",
@@ -83,7 +86,7 @@ const BOT_QA_PROMPT = [
 ].join(" ");
 const BACK_EN_PROMPT = [
   "Translate this Grafton Flowers WhatsApp Arabic reply back into English for a meaning check.",
-  "Keep names, numbers, QAR prices, URLs, product names, order numbers, and phone numbers exactly.",
+  "Keep names, numbers, QAR prices, URLs, product names, order numbers, phone numbers, times, and dates exactly.",
   "Translate the meaning, not word-by-word. Do not add, drop, or soften facts.",
   "Return JSON only: {\"translation\":\"...\"}."
 ].join(" ");
@@ -566,6 +569,203 @@ function preservedProductNames(source, catalog) {
   return names;
 }
 
+const MONTH_NAME = "(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
+const PLACEHOLDER_RE = /⟦T\d+⟧|\[\[KEEP\d+\]\]/g;
+
+function countOccurrences(haystack, needle) {
+  const text = String(haystack || "");
+  const value = String(needle || "");
+  if (!value) return 0;
+  let count = 0;
+  let from = 0;
+  while (from <= text.length - value.length) {
+    const at = text.indexOf(value, from);
+    if (at === -1) break;
+    count += 1;
+    from = at + value.length;
+  }
+  return count;
+}
+
+function catalogNamePattern(name) {
+  const escaped = escapeRegExp(name);
+  const start = /^\w/.test(name) ? "\\b" : "";
+  const end = /\w$/.test(name) ? "\\b" : "";
+  return new RegExp(start + escaped + end, "g");
+}
+
+function addProtectedMatches(spans, text, regex, kind) {
+  const flags = regex.flags.indexOf("g") === -1 ? regex.flags + "g" : regex.flags;
+  const re = new RegExp(regex.source, flags);
+  let match;
+  while ((match = re.exec(text))) {
+    if (!match[0]) {
+      re.lastIndex += 1;
+      continue;
+    }
+    spans.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      value: match[0],
+      kind
+    });
+  }
+}
+
+function collectProtectedSpans(source, catalog) {
+  const text = String(source || "");
+  const spans = [];
+  addProtectedMatches(spans, text, /https?:\/\/[^\s)]+/gi, "url");
+  addProtectedMatches(spans, text, /\bwww\.[^\s)]+/gi, "url");
+  addProtectedMatches(spans, text, /#?[A-Z]{2,}[A-Z0-9]*-\d+/g, "order");
+  addProtectedMatches(spans, text, /QAR\s*\d+(?:\.\d+)?/gi, "price");
+  addProtectedMatches(spans, text, /\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:[AaPp]\.[Mm]\.|[AaPp][Mm]))?(?![A-Za-z0-9])/g, "time");
+  addProtectedMatches(spans, text, /\b\d{1,2}\s*(?:[AaPp]\.[Mm]\.|[AaPp][Mm])(?![A-Za-z0-9])/g, "time");
+  addProtectedMatches(spans, text, /\b\d{4}-\d{2}-\d{2}\b/g, "date");
+  addProtectedMatches(spans, text, /\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/g, "date");
+  addProtectedMatches(spans, text, new RegExp("\\b\\d{1,2}\\s+" + MONTH_NAME + "(?:,?\\s+\\d{4})?\\b", "gi"), "date");
+  addProtectedMatches(spans, text, new RegExp("\\b" + MONTH_NAME + "\\s+\\d{1,2}(?:,?\\s+\\d{4})?\\b", "gi"), "date");
+  addProtectedMatches(spans, text, /\+?\d[\d\s-]{6,20}\d/g, "phone");
+  if (Array.isArray(catalog)) {
+    const names = catalog
+      .map((product) => (product && typeof product.name === "string" ? product.name : ""))
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    for (const name of names) {
+      addProtectedMatches(spans, text, catalogNamePattern(name), "product");
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || b.end - a.end || a.kind.localeCompare(b.kind));
+  const chosen = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    chosen.push(span);
+    cursor = span.end;
+  }
+  return chosen;
+}
+
+function placeholderFor(index, source) {
+  const text = String(source || "");
+  if (text.indexOf("⟦") === -1 && text.indexOf("⟧") === -1) return "⟦T" + index + "⟧";
+  return "[[KEEP" + index + "]]";
+}
+
+function protectTranslationTokens(source, catalog) {
+  const text = String(source || "");
+  const spans = collectProtectedSpans(text, catalog);
+  const tokens = [];
+  let out = "";
+  let cursor = 0;
+  spans.forEach((span, index) => {
+    out += text.slice(cursor, span.start);
+    const placeholder = placeholderFor(index, text);
+    tokens.push({ placeholder, value: span.value, kind: span.kind });
+    out += placeholder;
+    cursor = span.end;
+  });
+  out += text.slice(cursor);
+  return { text: out, tokens, source: text };
+}
+
+function restoreTranslationTokens(translated, packed) {
+  let text = String(translated || "");
+  const tokens = packed && Array.isArray(packed.tokens) ? packed.tokens : [];
+  for (const token of tokens) {
+    if (!token || !token.placeholder) continue;
+    if (text.indexOf(token.placeholder) !== -1) {
+      text = text.split(token.placeholder).join(token.value);
+    }
+  }
+  if (/⟦T\d+⟧|\[\[KEEP\d+\]\]|⟦|⟧/.test(text)) {
+    return { ok: false, text: "", reason: "placeholder" };
+  }
+  const needed = new Map();
+  for (const token of tokens) {
+    needed.set(token.value, (needed.get(token.value) || 0) + 1);
+  }
+  for (const [value, count] of needed) {
+    if (countOccurrences(text, value) < count) {
+      return { ok: false, text: "", reason: "missing" };
+    }
+  }
+  return { ok: true, text, reason: "" };
+}
+
+function lastArabicIndex(text) {
+  const value = String(text || "");
+  for (let i = value.length - 1; i >= 0; i -= 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x0600 && code <= 0x06FF) return i;
+  }
+  return -1;
+}
+
+function protectedTokenValues(source, catalog) {
+  const seen = [];
+  for (const span of collectProtectedSpans(source, catalog)) {
+    if (seen.indexOf(span.value) === -1) seen.push(span.value);
+  }
+  return seen.sort((a, b) => b.length - a.length);
+}
+
+function stripProtectedTokens(text, source, catalog) {
+  let out = String(text || "");
+  for (const value of protectedTokenValues(source, catalog)) {
+    out = out.split(value).join(" ");
+  }
+  return out;
+}
+
+function protectedTokenCountsMatch(source, translated, catalog) {
+  const needed = new Map();
+  for (const span of collectProtectedSpans(source, catalog)) {
+    needed.set(span.value, (needed.get(span.value) || 0) + 1);
+  }
+  for (const [value, count] of needed) {
+    if (countOccurrences(translated, value) !== count) return false;
+  }
+  return true;
+}
+
+function catalogProductNamesMatch(source, translated, catalog) {
+  if (!Array.isArray(catalog)) return true;
+  const src = String(source || "");
+  const out = String(translated || "");
+  for (const product of catalog) {
+    const name = product && typeof product.name === "string" ? product.name : "";
+    if (!name) continue;
+    const needed = countOccurrences(src, name);
+    if (!needed) continue;
+    if (countOccurrences(out, name) !== needed) return false;
+  }
+  return true;
+}
+
+function hasTrailingDuplicateFragments(source, translated, catalog) {
+  const text = String(translated || "").trim();
+  const last = lastArabicIndex(text);
+  if (last === -1) return false;
+  const body = text.slice(0, last + 1);
+  let tail = text.slice(last + 1);
+  if (!tail.trim()) return false;
+  tail = stripProtectedTokens(tail, source, catalog);
+  tail = tail.replace(/[×xX*.,!?؟،:;\-]/g, " ").replace(/\s+/g, " ").trim();
+  if (!tail) return false;
+  const earlier = body + "\n" + String(source || "");
+  const leftoverNums = tail.match(/\d+/g) || [];
+  for (const amount of leftoverNums) {
+    if (earlier.indexOf(amount) !== -1) return true;
+  }
+  if (/\b(?:a\.?m\.?|p\.?m\.?)\b/i.test(tail) && /\b(?:a\.?m\.?|p\.?m\.?)\b/i.test(earlier)) return true;
+  const leftoverWords = tail.match(/[A-Za-z]{2,}/g) || [];
+  for (const word of leftoverWords) {
+    if (new RegExp("\\b" + escapeRegExp(word) + "\\b", "i").test(earlier)) return true;
+  }
+  return leftoverNums.length > 0 || leftoverWords.length > 0;
+}
+
 function translationKeepsFacts(source, translated, catalog) {
   const out = String(translated || "");
   if (!out) return false;
@@ -593,6 +793,8 @@ function translationKeepsFacts(source, translated, catalog) {
   for (const amount of digits) {
     if (out.indexOf(amount) === -1) return false;
   }
+  if (!protectedTokenCountsMatch(src, out, catalog)) return false;
+  if (!catalogProductNamesMatch(src, out, catalog)) return false;
   return true;
 }
 
@@ -622,7 +824,7 @@ function allowedLatinTokens(source, catalog) {
 }
 
 function leftoverEnglishWords(source, translated, catalog) {
-  let text = String(translated || "");
+  let text = stripProtectedTokens(String(translated || ""), source, catalog);
   for (const url of preservedUrls(text).concat(preservedUrls(source))) {
     text = text.split(url).join(" ");
   }
@@ -650,6 +852,8 @@ function validTranslation(source, translated, direction, catalog) {
   if (!translationKeepsFacts(source, text, catalog)) return false;
   if (direction === "en-ar" && /[A-Za-z]/.test(String(source || "")) && !hasArabic(text)) return false;
   if (direction === "en-ar" && !translationIsCleanArabic(source, text, catalog)) return false;
+  if (direction === "en-ar" && hasTrailingDuplicateFragments(source, text, catalog)) return false;
+  if (/⟦T\d+⟧|\[\[KEEP\d+\]\]|⟦|⟧/.test(text)) return false;
   if (containsPaymentLink(text) && !containsPaymentLink(source)) return false;
   return true;
 }
@@ -2118,6 +2322,10 @@ module.exports = {
   translationIsCleanArabic,
   validTranslation,
   meaningDiffers,
+  protectTranslationTokens,
+  restoreTranslationTokens,
+  hasTrailingDuplicateFragments,
+  collectProtectedSpans,
   isThanks,
   isCancelRequest,
   isOrderId,
