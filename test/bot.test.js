@@ -677,6 +677,13 @@ test("language detection keeps an English chat in English when an Arabic gift ca
     priorCustomerMessages: true
   }), "ar");
   assert.equal(bot.englishStandIn("السلام عليكم"), "Hello");
+  assert.equal(bot.confidentEnglishStandIn("السلام عليكم"), "Hello");
+  assert.equal(bot.confidentEnglishStandIn("ممكن اشوف الكرت اذا جهز"), "");
+  assert.equal(bot.englishStandIn("ممكن اشوف الكرت اذا جهز"), "ممكن اشوف الكرت اذا جهز");
+  assert.equal(bot.translationIsFragment("ممكن اشوف الكرت اذا جهز", "what card"), true);
+  assert.equal(bot.translationIsFragment("ممكن اشوف الكرت اذا جهز", "Can I see the card if it's ready?"), false);
+  assert.equal(bot.validTranslation("ممكن اشوف الكرت اذا جهز", "what card", "ar-en"), false);
+  assert.equal(bot.validTranslation("ممكن اشوف الكرت اذا جهز", "Can I see the card if it's ready?", "ar-en"), true);
   assert.equal(bot.shouldTranslateOutgoing("ar", "The roses are ready.", false), true);
   assert.equal(bot.shouldTranslateOutgoing("en", "The roses are ready.", false), false);
   assert.equal(bot.shouldTranslateOutgoing("ar", "الورد جاهز", false), false);

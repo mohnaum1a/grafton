@@ -1065,6 +1065,9 @@ function createServer(options = {}) {
     });
     if (req.method === "HEAD") res.end();
     else res.end(json);
+    retryMissingIncomingTranslations().catch(() => {
+      console.error("translation retry failed");
+    });
   }
 
   function sendSearch(req, res, url) {
@@ -2744,6 +2747,50 @@ function createServer(options = {}) {
     return text;
   }
 
+  const translationInFlight = new Set();
+  const translationRetryCounts = new Map();
+  const translationRetryTimers = new Set();
+
+  function scheduleIncomingTranslationRetry(item) {
+    if (!item || !item.phone || !item.id || !configuredOpenAIKey()) return;
+    const key = item.phone + ":" + item.id;
+    const count = translationRetryCounts.get(key) || 0;
+    if (count >= 4) return;
+    translationRetryCounts.set(key, count + 1);
+    const timer = setTimeout(() => {
+      translationRetryTimers.delete(timer);
+      persistIncomingTranslations([item]).catch(() => {
+        console.error("translation retry failed");
+      });
+    }, Math.min(8000, 1500 + count * 1500));
+    translationRetryTimers.add(timer);
+    if (typeof timer.unref === "function") timer.unref();
+  }
+
+  function missingIncomingTranslationItems() {
+    const existing = translationMap();
+    const items = [];
+    for (const line of loadTailLines(eventsFile)) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      for (const item of inboundMessages(parsed.body, parsed.receivedAt)) {
+        if (!item || !item.phone || !item.id) continue;
+        if (isLocationType(item.type)) continue;
+        const original = inboundTranslateSource(item);
+        if (!original || !bot.hasArabic(original)) continue;
+        if (existing.has(item.phone + ":" + item.id)) continue;
+        items.push(item);
+      }
+    }
+    return items.slice(-40);
+  }
+
+  function retryMissingIncomingTranslations() {
+    const missing = missingIncomingTranslationItems();
+    if (!missing.length) return Promise.resolve();
+    return persistIncomingTranslations(missing);
+  }
+
   async function persistIncomingTranslations(items) {
     if (!Array.isArray(items) || !items.length) return;
     const existing = translationMap();
@@ -2753,21 +2800,32 @@ function createServer(options = {}) {
       const original = inboundTranslateSource(item);
       if (!original || !bot.hasArabic(original)) continue;
       const key = item.phone + ":" + item.id;
-      if (existing.has(key)) continue;
-      const english = await translateText(original, "ar-en", { phone: item.phone, excludeText: original });
-      if (!english) continue;
-      const record = {
-        at: new Date(nowMs()).toISOString(),
-        phone: item.phone,
-        id: item.id,
-        original,
-        english
-      };
+      if (existing.has(key) || translationInFlight.has(key)) continue;
+      translationInFlight.add(key);
       try {
-        fs.appendFileSync(translationsFile, JSON.stringify(record) + "\n");
-        existing.set(key, record);
-      } catch (err) {
-        console.error("translation save failed");
+        const english = await translateText(original, "ar-en", { phone: item.phone, excludeText: original });
+        const local = english ? "" : bot.confidentEnglishStandIn(original);
+        const saved = english || local;
+        if (!saved || bot.translationIsFragment(original, saved)) {
+          scheduleIncomingTranslationRetry(item);
+          continue;
+        }
+        const record = {
+          at: new Date(nowMs()).toISOString(),
+          phone: item.phone,
+          id: item.id,
+          original,
+          english: saved
+        };
+        try {
+          fs.appendFileSync(translationsFile, JSON.stringify(record) + "\n");
+          existing.set(key, record);
+          translationRetryCounts.delete(key);
+        } catch (err) {
+          console.error("translation save failed");
+        }
+      } finally {
+        translationInFlight.delete(key);
       }
     }
   }
@@ -2891,6 +2949,9 @@ function createServer(options = {}) {
 
   migrateExistingChats();
   releaseImplicitHuman();
+  retryMissingIncomingTranslations().catch(() => {
+    console.error("translation retry failed");
+  });
   if (options.recoverStoredMedia !== false) {
     persistStoredAudio().catch(() => {
       console.error("audio save failed");
@@ -2906,7 +2967,11 @@ function createServer(options = {}) {
     considerNudges().catch(() => {});
   }, 60 * 1000);
   if (typeof nudgeTimer.unref === "function") nudgeTimer.unref();
-  server.on("close", () => clearInterval(nudgeTimer));
+  server.on("close", () => {
+    clearInterval(nudgeTimer);
+    for (const timer of translationRetryTimers) clearTimeout(timer);
+    translationRetryTimers.clear();
+  });
   if (typeof options.attachNudges === "function") options.attachNudges(() => considerNudges());
 
   return server;
@@ -3186,6 +3251,9 @@ function buildChats(lines, replyLines, state, staff, mediaDir, translations) {
         if (item.id && translations && typeof translations.get === "function") {
           const found = translations.get(item.phone + ":" + item.id);
           if (found && found.english) item.translation = found.english;
+          else if (item.from !== "agent" && bot.hasArabic(item.text) && item.type !== "location" && item.type !== "live_location") {
+            item.translationPending = true;
+          }
         }
         messages.push(item);
         if (!inboundByPhone.has(item.phone)) inboundByPhone.set(item.phone, []);
@@ -3861,6 +3929,7 @@ function publicMessage(item, mediaDir) {
   if (item.staffId) out.staffId = item.staffId;
   if (item.staffName) out.staffName = item.staffName;
   if (typeof item.translation === "string" && item.translation) out.translation = item.translation;
+  if (item.translationPending === true && !out.translation) out.translationPending = true;
   if (typeof item.originalEnglish === "string" && item.originalEnglish) out.originalEnglish = item.originalEnglish;
   if (item.type === "image") {
     const caption = typeof item.caption === "string" ? item.caption : captionFromImageText(item.text);
